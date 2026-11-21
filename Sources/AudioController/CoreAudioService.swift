@@ -1,3 +1,4 @@
+import AudioToolbox
 import CoreAudio
 import Dispatch
 import Foundation
@@ -118,8 +119,12 @@ final class CoreAudioService {
     func setDefault(uid: String, direction: AudioDirection) throws {
         defer { refresh() }
         let (id, _) = try resolve(uid, direction: direction)
+        let systemDefault = Property(Self.system, direction.defaultSelector)
+        if systemDefault.read(AudioDeviceID(kAudioObjectUnknown)) == id { return }
         guard canBeDefault(id, direction: direction) else { throw AudioServiceError.unsupported }
-        try Property(Self.system, direction.defaultSelector).write(id)
+        try systemDefault.write(id)
+        // The write requests a change. Only the readback in refresh() updates the selection.
+        scheduleRefresh()
     }
 
     func setLevel(_ value: Double, uid: String, direction: AudioDirection) throws {
@@ -183,10 +188,17 @@ final class CoreAudioService {
         let transport = Property(id, kAudioDevicePropertyTransportType)
         let defaultEligibility = Property(id, kAudioDevicePropertyDeviceCanBeDefaultDevice, scope: direction.scope)
         var observed: Set<Property> = [name, transport, defaultEligibility]
-        // The service exposes main controls or a single channel on a mono device.
+        observed.formUnion(levelProperties(id, direction: direction, channels: channels))
+        // A device can change its jack route without leaving the system device list.
+        observed.insert(Property(id, kAudioDevicePropertyDataSource, scope: direction.scope))
+        if direction == .output && channels == 2 {
+            // Some devices report external changes on their physical channels.
+            for element: AudioObjectPropertyElement in [1, 2] {
+                observed.insert(Property(id, kAudioDevicePropertyVolumeScalar, scope: direction.scope, element: element))
+            }
+        }
         for channel in 0...(channels == 1 ? 1 : 0) {
             let element = AudioObjectPropertyElement(channel)
-            observed.insert(Property(id, kAudioDevicePropertyVolumeScalar, scope: direction.scope, element: element))
             if direction == .output {
                 observed.insert(Property(id, kAudioDevicePropertyMute, scope: direction.scope, element: element))
             }
@@ -207,14 +219,25 @@ final class CoreAudioService {
         )
     }
 
+    private func levelProperties(
+        _ id: AudioDeviceID, direction: AudioDirection, channels: Int
+    ) -> [Property] {
+        let scope = direction.scope
+        var candidates: [Property] = []
+        if direction == .output {
+            candidates.append(Property(id, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: scope))
+        }
+        candidates.append(Property(id, kAudioDevicePropertyVolumeScalar, scope: scope))
+        if channels == 1 {
+            candidates.append(Property(id, kAudioDevicePropertyVolumeScalar, scope: scope, element: 1))
+        }
+        return candidates
+    }
+
     private func levelControl(
         _ id: AudioDeviceID, direction: AudioDirection, channels: Int
     ) -> (Property, Float32)? {
-        var candidates = [Property(id, kAudioDevicePropertyVolumeScalar, scope: direction.scope)]
-        if channels == 1 {
-            candidates.append(Property(id, kAudioDevicePropertyVolumeScalar, scope: direction.scope, element: 1))
-        }
-        let readable = candidates.compactMap { property -> (Property, Float32)? in
+        let readable = levelProperties(id, direction: direction, channels: channels).compactMap { property -> (Property, Float32)? in
             guard let value = property.read(Float32(0)), value.isFinite, (0...1).contains(value) else { return nil }
             return (property, value)
         }

@@ -18,6 +18,7 @@ if [[ ! "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 
 mkdir -p "$ROOT_DIR/build"
+"$ROOT_DIR/Scripts/build-app-icon.sh" "$ROOT_DIR/build/AppIcon.icns"
 LAST_BUILD=0
 if [[ -f "$ROOT_DIR/build/.last-build-number" ]]; then
     read -r LAST_BUILD < "$ROOT_DIR/build/.last-build-number"
@@ -40,6 +41,7 @@ CONTENTS="$APP_DIR/Contents"
 rm -rf "$APP_DIR"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 cp "$BIN_DIR/AudioController" "$CONTENTS/MacOS/AudioController"
+cp "$ROOT_DIR/build/AppIcon.icns" "$CONTENTS/Resources/AppIcon.icns"
 
 cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -49,6 +51,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>CFBundleDevelopmentRegion</key><string>en</string>
     <key>CFBundleExecutable</key><string>AudioController</string>
     <key>CFBundleIdentifier</key><string>com.oleksandr.AudioController</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>AudioController</string>
     <key>CFBundleDisplayName</key><string>Audio Controller</string>

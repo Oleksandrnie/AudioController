@@ -2,17 +2,24 @@ import SwiftUI
 
 struct AudioControllerView: View {
     @ObservedObject var model: AudioControllerModel
+    @ObservedObject var shortcut: PopoverShortcut
+    @FocusState private var deviceListFocused: Bool
+    private static let keypadEnter = KeyEquivalent("\u{3}")
 
     var body: some View {
         VStack(spacing: 0) {
             if model.showingSettings {
-                SettingsPanel(model: model)
+                SettingsPanel(model: model, shortcut: shortcut)
             } else {
                 header
                 sectionPicker
                 deviceList
                 footer
             }
+        }
+        .defaultFocus($deviceListFocused, true)
+        .onChange(of: model.showingSettings) { _, showingSettings in
+            if !showingSettings { deviceListFocused = true }
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -31,7 +38,7 @@ struct AudioControllerView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 4)
-            Button { model.showingSettings = true } label: {
+            Button { openSettings() } label: {
                 Image(systemName: "gearshape")
                     .font(.system(size: 15, weight: .medium))
                     .frame(width: 28, height: 28)
@@ -39,6 +46,12 @@ struct AudioControllerView: View {
             }
             .buttonStyle(.plain)
             .help("Settings")
+            .accessibilityLabel("Settings")
+            .onKeyPress(.return) {
+                guard !deviceListFocused else { return .ignored }
+                openSettings()
+                return .handled
+            }
         }
         .font(.system(size: 12, weight: .medium))
         .foregroundStyle(.secondary)
@@ -76,14 +89,44 @@ struct AudioControllerView: View {
         .padding(.bottom, 7)
     }
 
+    private func openSettings() {
+        deviceListFocused = false
+        model.showingSettings = true
+    }
+
     private var deviceList: some View {
         VStack(spacing: 2) {
             ForEach(model.visibleDevices) { device in
-                DeviceRow(device: device, model: model)
+                DeviceRow(device: device, model: model,
+                          isKeyboardTarget: deviceListFocused && model.keyboardDeviceID == device.id)
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
+        .focusable()
+        .focused($deviceListFocused)
+        .focusEffectDisabled()
+        .accessibilityLabel("Audio devices")
+        .accessibilityHint("Tab switches Input and Output. Shift-Tab leaves the device list.")
+        .onKeyPress(keys: [.tab, .upArrow, .downArrow, .leftArrow, .rightArrow, .return, Self.keypadEnter],
+                    phases: [.down, .repeat]) { press in
+            guard deviceListFocused, press.modifiers.intersection([.command, .option, .control, .shift]).isEmpty else {
+                return .ignored
+            }
+
+            switch press.key {
+            case .tab:
+                if press.phase == .down { model.section = model.section == .output ? .input : .output }
+            case .downArrow: model.moveKeyboardFocus(by: 1)
+            case .upArrow: model.moveKeyboardFocus(by: -1)
+            case .return, Self.keypadEnter:
+                if press.phase == .down { model.selectKeyboardDevice() }
+            case .leftArrow: model.adjustKeyboardLevel(by: -0.05)
+            case .rightArrow: model.adjustKeyboardLevel(by: 0.05)
+            default: return .ignored
+            }
+            return .handled
+        }
     }
 
     private var footer: some View {
@@ -113,6 +156,10 @@ struct AudioControllerView: View {
                     .font(.system(size: 11, weight: .medium))
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+                    .onKeyPress(.return) {
+                        NSApplication.shared.terminate(nil)
+                        return .handled
+                    }
             }
             .padding(.horizontal, 15)
             .padding(.bottom, 11)
@@ -124,6 +171,7 @@ struct AudioControllerView: View {
 private struct DeviceRow: View {
     let device: AudioDevice
     @ObservedObject var model: AudioControllerModel
+    let isKeyboardTarget: Bool
 
     private var current: AudioDevice {
         model.visibleDevices.first(where: { $0.id == device.id }) ?? device
@@ -131,27 +179,40 @@ private struct DeviceRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: current.symbol)
-                .font(.system(size: 17, weight: .medium))
-                .foregroundStyle(current.accent == .gray ? Color.primary.opacity(0.82) : .white)
-                .frame(width: 38, height: 38)
-                .background {
-                    Circle().fill(current.isDefault ? current.accent : Color.primary.opacity(0.11))
-                }
+            Button {
+                if current.canBeDefault && !current.isDefault { model.select(current) }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: current.symbol)
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(current.accent == .gray ? Color.primary.opacity(0.82) : .white)
+                        .frame(width: 38, height: 38)
+                        .background {
+                            Circle().fill(current.isDefault ? current.accent : Color.primary.opacity(0.11))
+                        }
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(current.name)
-                    .font(.system(size: 13, weight: current.isDefault ? .semibold : .medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if current.isDefault {
-                    Text("CURRENT DEVICE")
-                        .font(.system(size: 8, weight: .bold, design: .rounded))
-                        .tracking(0.8)
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(current.name)
+                            .font(.system(size: 13, weight: current.isDefault ? .semibold : .medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if current.isDefault {
+                            Text("CURRENT DEVICE")
+                                .font(.system(size: 8, weight: .bold, design: .rounded))
+                                .tracking(0.8)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(minWidth: 116, maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
+                .contentShape(Rectangle())
             }
-            .frame(minWidth: 116, maxWidth: .infinity, alignment: .leading)
+            .buttonStyle(.plain)
+            .disabled(!current.canBeDefault)
+            .accessibilityLabel(current.name)
+            .accessibilityHint("Select as the system device")
+            .accessibilityAddTraits(current.isDefault ? .isSelected : [])
 
             if model.section == .output {
                 Button { model.toggleMute(for: current) } label: {
@@ -196,8 +257,13 @@ private struct DeviceRow: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(current.isDefault ? Color.primary.opacity(0.045) : .clear)
         }
-        .contentShape(Rectangle())
-        .onTapGesture { if current.canBeDefault { model.select(current) } }
+        .overlay {
+            if isKeyboardTarget {
+                RoundedRectangle(cornerRadius: 9)
+                    .strokeBorder(Color.accentColor.opacity(0.75), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
         .opacity(current.canBeDefault ? 1 : 0.76)
         .accessibilityElement(children: .contain)
     }
@@ -205,11 +271,15 @@ private struct DeviceRow: View {
 
 private struct SettingsPanel: View {
     @ObservedObject var model: AudioControllerModel
+    @ObservedObject var shortcut: PopoverShortcut
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Button { model.showingSettings = false } label: {
+                Button {
+                    shortcut.cancelRecording()
+                    model.showingSettings = false
+                } label: {
                     Label("Back", systemImage: "chevron.left")
                 }
                 .buttonStyle(.plain)
@@ -244,8 +314,10 @@ private struct SettingsPanel: View {
                     .font(.system(size: 9, weight: .bold, design: .rounded))
                     .tracking(1)
                     .foregroundStyle(.tertiary)
-                shortcutRow("Open / close popover", keys: "⌥ ⌘ A")
-                shortcutRow("Cycle output device", keys: "⌥ ⌘ O")
+                shortcutRow
+                if let error = shortcut.error {
+                    Text(error).font(.system(size: 10)).foregroundStyle(.orange)
+                }
             }
             .padding(14)
 
@@ -287,15 +359,24 @@ private struct SettingsPanel: View {
         .padding(.vertical, 9)
     }
 
-    private func shortcutRow(_ title: String, keys: String) -> some View {
+    private var shortcutRow: some View {
         HStack {
-            Text(title).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text("Open / close popover").font(.system(size: 11)).foregroundStyle(.secondary)
             Spacer()
-            Text(keys)
-                .font(.system(size: 10, weight: .medium, design: .rounded))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+            Button {
+                if shortcut.isRecording {
+                    shortcut.cancelRecording()
+                } else {
+                    shortcut.beginRecording()
+                }
+            } label: {
+                Text(shortcut.isRecording ? "Press shortcut…" : shortcut.label)
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+            }
+            .buttonStyle(.plain)
         }
     }
 }

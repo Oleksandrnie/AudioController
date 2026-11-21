@@ -8,7 +8,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
-for tool in swift codesign hdiutil; do
+for tool in swift codesign hdiutil sips iconutil SetFile; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "Error: missing tool: $tool. Install Xcode or Command Line Tools." >&2
         exit 1
