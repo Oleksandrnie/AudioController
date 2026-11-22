@@ -539,7 +539,7 @@ final class AudioControllerModel: ObservableObject {
         if normalizedName.contains("airpod") { return "airpodspro" }
         if direction == .input { return "mic.fill" }
         if endpoint.transportType == kAudioDeviceTransportTypeBuiltIn {
-            return "laptopcomputer.speaker"
+            return "laptopcomputer"
         }
         if endpoint.transportType == kAudioDeviceTransportTypeBluetooth ||
             endpoint.transportType == kAudioDeviceTransportTypeBluetoothLE {

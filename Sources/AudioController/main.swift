@@ -48,7 +48,7 @@ private final class PopoverController: NSObject, NSApplicationDelegate, NSPopove
         let symbol: String
         let description: String
         if let activeOutput {
-            symbol = activeOutput.symbol == "laptopcomputer.speaker" ? "play.circle.fill" : activeOutput.displaySymbol
+            symbol = activeOutput.symbol == "laptopcomputer" ? "play.circle.fill" : activeOutput.displaySymbol
             description = "Audio Controller · Output: \(activeOutput.name)"
         } else {
             symbol = "speaker.slash.fill"
