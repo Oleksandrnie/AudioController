@@ -23,12 +23,18 @@ struct AppAudioControlIssue: Equatable, Sendable {
     let sourceName: String
     let message: String
     let offersPrivacySettings: Bool
+    let isCleanupFailure: Bool
 
     init(_ error: Error, source: AppAudioSource) {
         sourceID = source.id
         sourceName = source.name
         message = "\(source.name) · \(error.localizedDescription)"
         offersPrivacySettings = (error as? AppAudioRouteError)?.offersPrivacySettings == true
+        if case .cleanupFailed = error as? AppAudioRouteError {
+            isCleanupFailure = true
+        } else {
+            isCleanupFailure = false
+        }
     }
 }
 
@@ -120,6 +126,7 @@ final class AppAudioService {
     var onControlChange: (() -> Void)?
     var onControlError: ((AppAudioControlIssue) -> Void)?
     var onRouteFinished: ((String) -> Void)?
+    var onRetryReady: (() -> Void)?
     var onPlaybackError: ((String) -> Void)?
     private(set) var sources: [AppAudioSource] = []
     private(set) var discoveryIssue: String?
@@ -127,15 +134,24 @@ final class AppAudioService {
     private(set) var runningAppIDs = Set<String>()
     private var lastDiagnostic: String?
     private var polling: Task<Void, Never>?
+    private var discoveryListener: AudioObjectPropertyListenerBlock?
+    private var hasProcessListListener = false
+    private var observedProcessIDs: Set<AudioObjectID> = []
     private var sessions: [String: Session] = [:]
-    private var failedProcesses: [String: [AudioObjectID: pid_t]] = [:]
+    private var routeFailures: [String: RouteFailure] = [:]
     private var cleanupFailureIDs = Set<String>()
+    private var cleanupFailureProcessIDs = Set<AudioObjectID>()
     private let playback = AppAudioPlaybackService()
     private struct Session {
         let token: UUID
         let processPIDs: [AudioObjectID: pid_t]
         let route: AppAudioRoute
         let task: Task<Void, Never>
+    }
+
+    private struct RouteFailure {
+        let processPIDs: [AudioObjectID: pid_t]
+        let retry: Task<Void, Never>?
     }
 
     var stoppingIDs: Set<String> { Set(sessions.filter { $0.value.task.isCancelled }.keys) }
@@ -148,17 +164,30 @@ final class AppAudioService {
     }
 
     func allowRetry(for id: String) {
-        failedProcesses.removeValue(forKey: id)
+        routeFailures.removeValue(forKey: id)?.retry?.cancel()
     }
 
     func allowRetries() {
-        failedProcesses.removeAll()
+        for failure in routeFailures.values { failure.retry?.cancel() }
+        routeFailures.removeAll()
+    }
+
+    func defaultOutputChanged() {
+        allowRetries()
+        for id in Array(sessions.keys) { disable(id) }
     }
 
     func canEnableCurrent(_ source: AppAudioSource) -> Bool {
-        polling != nil && canControlVolume && !source.processPIDs.isEmpty && sessions[source.id] == nil
-            && !cleanupFailureIDs.contains(source.id) && failedProcesses[source.id] != source.processPIDs
-            && sources.contains { $0.id == source.id && $0.processPIDs == source.processPIDs }
+        guard polling != nil, canControlVolume, !source.processPIDs.isEmpty, sessions[source.id] == nil,
+              !cleanupFailureIDs.contains(source.id), routeFailures[source.id]?.processPIDs != source.processPIDs,
+              cleanupFailureProcessIDs.isDisjoint(with: source.processPIDs.keys),
+              sources.contains(where: { $0.id == source.id && $0.processPIDs == source.processPIDs }) else {
+            return false
+        }
+        // Attribution can change before a cancelled route releases its tap.
+        return !sessions.values.contains { session in
+            session.processPIDs.keys.contains { source.processPIDs[$0] != nil }
+        }
     }
 
     /// Starts a route from the current HAL snapshot without triggering another discovery pass.
@@ -221,12 +250,50 @@ final class AppAudioService {
         if let failure {
             if let error = failure as? AppAudioRouteError, case .cleanupFailed = error {
                 cleanupFailureIDs.insert(id)
+                cleanupFailureProcessIDs.formUnion(source.processPIDs.keys)
+                onControlError?(AppAudioControlIssue(failure, source: source))
+            } else if polling != nil, sources.contains(where: { $0.id == id && $0.processPIDs == source.processPIDs }) {
+                recordRouteFailure(failure, for: source)
             }
-            failedProcesses[id] = source.processPIDs
-            onControlError?(AppAudioControlIssue(failure, source: source))
         }
         onControlChange?()
         if polling != nil { onRouteFinished?(id) }
+    }
+
+    private func recordRouteFailure(_ failure: Error, for source: AppAudioSource) {
+        let delay: Duration?
+        let report: Bool
+        switch failure as? AppAudioRouteError {
+        case .sourceChanged, .outputChanged:
+            delay = .seconds(1)
+            report = false
+        case .noAudio:
+            delay = .seconds(15)
+            report = false
+        case .interrupted, .sourceRouteUnavailable, .sourceUsesOtherOutputs:
+            delay = .seconds(5)
+            report = true
+        case .missingUsageDescription, .unsupportedOutput, .tapSelectionMismatch, .cleanupFailed:
+            delay = nil
+            report = true
+        case .captureStart(let status) where status == kAudioDevicePermissionsError:
+            delay = nil
+            report = true
+        default:
+            // An output can change its stream layout or sample rate without changing its UID.
+            delay = .seconds(15)
+            report = true
+        }
+        let retry = delay.map { delay in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled, let self, self.polling != nil else { return }
+                routeFailures.removeValue(forKey: source.id)
+                onRetryReady?()
+            }
+        }
+        routeFailures[source.id] = RouteFailure(processPIDs: source.processPIDs, retry: retry)
+        if report { onControlError?(AppAudioControlIssue(failure, source: source)) }
     }
 
     func start() {
@@ -240,14 +307,60 @@ final class AppAudioService {
                 self.refresh()
             }
         }
+        observeAudioProcesses()
         refresh()
     }
 
     func stop() {
         polling?.cancel()
         polling = nil
+        stopObservingAudioProcesses()
         playback.stop()
+        allowRetries()
         for id in sessions.keys { disable(id) }
+    }
+
+    private func observeAudioProcesses() {
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.polling != nil else { return }
+                self.refresh()
+            }
+        }
+        discoveryListener = listener
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var address = Self.propertyAddress(kAudioHardwarePropertyProcessObjectList)
+        let status = AudioObjectAddPropertyListenerBlock(system, &address, .main, listener)
+        hasProcessListListener = status == noErr
+        if !hasProcessListListener {
+            Self.logger.warning("App audio process-list listener failed with OSStatus \(status).")
+        }
+    }
+
+    private func updateProcessListeners(_ processIDs: Set<AudioObjectID>) {
+        guard let listener = discoveryListener else { return }
+        var address = Self.propertyAddress(kAudioProcessPropertyIsRunningOutput)
+        for id in observedProcessIDs.subtracting(processIDs) {
+            AudioObjectRemovePropertyListenerBlock(id, &address, .main, listener)
+            observedProcessIDs.remove(id)
+        }
+        for id in processIDs.subtracting(observedProcessIDs) {
+            if AudioObjectAddPropertyListenerBlock(id, &address, .main, listener) == noErr {
+                observedProcessIDs.insert(id)
+            }
+        }
+    }
+
+    private func stopObservingAudioProcesses() {
+        guard let listener = discoveryListener else { return }
+        updateProcessListeners([])
+        if hasProcessListListener {
+            let system = AudioObjectID(kAudioObjectSystemObject)
+            var address = Self.propertyAddress(kAudioHardwarePropertyProcessObjectList)
+            AudioObjectRemovePropertyListenerBlock(system, &address, .main, listener)
+            hasProcessListListener = false
+        }
+        discoveryListener = nil
     }
 
     func refresh() {
@@ -261,6 +374,7 @@ final class AppAudioService {
             )
             return
         }
+        updateProcessListeners(Set(objectIDs))
 
         let running = NSWorkspace.shared.runningApplications
         let nextRunningAppIDs = Set(running.map(Self.instanceID))
@@ -272,6 +386,7 @@ final class AppAudioService {
                                           launchDate: launchDate, name: app.localizedName ?? "Music")
         })
         let appsByPID = Dictionary(running.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
+        let ownerAppsByPID = appsByPID.filter { Self.isOwnerApp($0.value) }
         var grouped: [String: AppAudioSource] = [:]
         var unreadableCount = 0
         var firstFailure: String?
@@ -294,8 +409,8 @@ final class AppAudioService {
             let processApp = appsByPID[pid]
             let processBundleID = Self.bundleID(for: objectID) ?? processApp?.bundleIdentifier
             let executable = processApp?.executableURL ?? Self.executableURL(for: pid)
-            let app = Self.owner(of: pid, processApp: processApp, executable: executable, among: running)
-                ?? Self.owner(of: pid, helperBundleID: processBundleID, among: running)
+            let app = Self.owner(of: pid, processApp: processApp, bundleID: processBundleID,
+                                 executable: executable, among: ownerAppsByPID)
             let bundleID = app?.bundleIdentifier ?? processBundleID
             let fallbackName = processApp?.localizedName
                 ?? bundleID?.split(separator: ".").last.map(String.init)
@@ -304,7 +419,7 @@ final class AppAudioService {
             let name = app?.localizedName ?? fallbackName
             if bundleID?.hasPrefix("com.apple.coreaudio") == true || name == "coreaudiod" { continue }
             // Bundle IDs identify a preference, not a particular running instance.
-            let key = app.map(Self.instanceID) ?? "pid:\(pid):\(objectID)"
+            let key = app.map(Self.instanceID) ?? Self.processInstanceID(pid)
             let persistentLevelID = app?.bundleIdentifier
             let instancePID = app?.processIdentifier ?? pid
             if let existing = grouped[key] {
@@ -316,7 +431,7 @@ final class AppAudioService {
             } else {
                 grouped[key] = AppAudioSource(id: key, name: name,
                     persistentLevelID: persistentLevelID, processPIDs: [objectID: pid], instancePID: instancePID,
-                    playbackUnavailableReason: Self.browserPlaybackLimitation(bundleID: bundleID, name: name))
+                    playbackUnavailableReason: Self.browserPlaybackLimitation(bundleID: bundleID))
             }
         }
         reportDiscoveryIssue(
@@ -328,7 +443,7 @@ final class AppAudioService {
         // A nonempty process list with no readable entries cannot replace the previous snapshot.
         if unreadableCount > 0, unreadableCount == objectIDs.count { return }
 
-        for target in playback.pausedTargets {
+        for target in playback.pausedTargets where grouped[target.id] == nil {
             grouped[target.id] = AppAudioSource(id: target.id, name: target.name,
                 persistentLevelID: AppAudioPlaybackTarget.bundleID, processPIDs: [:], instancePID: target.pid)
         }
@@ -351,7 +466,9 @@ final class AppAudioService {
             sources = next
             runningAppIDs = nextRunningAppIDs
             let activeProcesses = Dictionary(uniqueKeysWithValues: next.map { ($0.id, $0.processPIDs) })
-            failedProcesses = failedProcesses.filter { activeProcesses[$0.key] == $0.value }
+            for (id, failure) in routeFailures where activeProcesses[id] != failure.processPIDs {
+                allowRetry(for: id)
+            }
             for (id, session) in sessions where !next.contains(where: {
                 $0.id == id && $0.processPIDs == session.processPIDs
             }) {
@@ -361,9 +478,8 @@ final class AppAudioService {
         }
     }
 
-    private static func browserPlaybackLimitation(bundleID: String?, name: String) -> String? {
-        if bundleID == "com.google.Chrome" || bundleID == "com.apple.Safari"
-            || (bundleID == "com.apple.WebKit.GPU" && name.hasPrefix("Safari ")) {
+    private static func browserPlaybackLimitation(bundleID: String?) -> String? {
+        if bundleID == "com.google.Chrome" || bundleID == "com.apple.Safari" {
             return "This browser does not expose a playback command for the media behind this audio source."
         }
         return nil
@@ -385,25 +501,79 @@ final class AppAudioService {
     }
 
     private static func instanceID(_ app: NSRunningApplication) -> String {
-        let launchTime = app.launchDate?.timeIntervalSinceReferenceDate ?? 0
+        guard let launchTime = app.launchDate?.timeIntervalSinceReferenceDate else {
+            return processInstanceID(app.processIdentifier)
+        }
         return "app:\(app.processIdentifier):\(launchTime)"
     }
 
-    private static func owner(of pid: pid_t, processApp: NSRunningApplication?, executable: URL?,
-                              among apps: [NSRunningApplication]) -> NSRunningApplication? {
-        if let processApp, processApp.bundleURL?.pathExtension == "app", !isHelper(processApp) {
-            return processApp
+    private static func processInstanceID(_ pid: pid_t) -> String {
+        guard let info = processInfo(for: pid) else { return "pid:\(pid)" }
+        return "pid:\(pid):\(info.pbi_start_tvsec):\(info.pbi_start_tvusec)"
+    }
+
+    private typealias ResponsibilityLookup = @convention(c) (pid_t) -> pid_t
+    private static let responsibilityLookup: ResponsibilityLookup? = {
+        // The private symbol is optional and can disappear in a macOS update.
+        let defaultSymbols = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let symbol = dlsym(defaultSymbols, "responsibility_get_pid_responsible_for_pid") else { return nil }
+        return unsafeBitCast(symbol, to: ResponsibilityLookup.self)
+    }()
+    private static let systemWebKitServicesPath = URL(
+        fileURLWithPath: "/System/Library/Frameworks/WebKit.framework/Versions/Current/XPCServices"
+    ).resolvingSymlinksInPath().path
+    private static let systemSafariPath = URL(fileURLWithPath: "/Applications/Safari.app")
+        .resolvingSymlinksInPath().path
+
+    private static func owner(of pid: pid_t, processApp: NSRunningApplication?, bundleID: String?,
+                              executable: URL?, among apps: [pid_t: NSRunningApplication]) -> NSRunningApplication? {
+        if let app = apps[pid] { return app }
+
+        let executablePath = executable?.resolvingSymlinksInPath().path
+        if let path = executablePath {
+            let candidates = apps.values.compactMap { app -> (app: NSRunningApplication, prefixLength: Int)? in
+                guard let bundle = app.bundleURL else { return nil }
+                let prefix = bundle.resolvingSymlinksInPath().path + "/Contents/"
+                return path.hasPrefix(prefix) ? (app, prefix.count) : nil
+            }
+            if let longest = candidates.map(\.prefixLength).max() {
+                return instanceOwning(pid, among: candidates.filter { $0.prefixLength == longest }.map(\.app))
+            }
         }
-        guard let executablePath = executable?.resolvingSymlinksInPath().path else { return nil }
-        // A launcher can be an unrelated app. Match helper binaries embedded in an app bundle.
-        let candidates = apps.compactMap { app -> (app: NSRunningApplication, prefixLength: Int)? in
-            guard let bundle = app.bundleURL, bundle.pathExtension == "app", !isHelper(app) else { return nil }
-            let prefix = bundle.resolvingSymlinksInPath().path + "/Contents/"
-            guard executablePath.hasPrefix(prefix) else { return nil }
-            return (app, prefix.count)
+
+        let isXPC = processApp?.bundleURL?.pathExtension == "xpc"
+            || executable?.pathComponents.contains(where: { $0.hasSuffix(".xpc") }) == true
+        if isXPC || bundleID?.hasPrefix("com.apple.WebKit.") == true {
+            return safariOwner(of: pid, webKitBundleID: bundleID, executablePath: executablePath, among: apps)
         }
-        guard let longest = candidates.map(\.prefixLength).max() else { return nil }
-        return instanceOwning(pid, among: candidates.filter { $0.prefixLength == longest }.map(\.app))
+
+        if let parentBundleID = parentBundleID(ofHelper: bundleID) {
+            let candidates = apps.values.filter { $0.bundleIdentifier == parentBundleID }
+            if !candidates.isEmpty { return instanceOwning(pid, among: candidates) }
+        }
+        return nil
+    }
+
+    private static func safariOwner(of pid: pid_t, webKitBundleID: String?, executablePath: String?,
+                                    among apps: [pid_t: NSRunningApplication]) -> NSRunningApplication? {
+        // Safari's shared WebKit service can be parented to launchd. Verify both the
+        // system XPC executable and the particular installed Safari instance that owns it.
+        guard let webKitBundleID, webKitBundleID.hasPrefix("com.apple.WebKit."),
+              let executablePath,
+              executablePath.hasPrefix("\(systemWebKitServicesPath)/\(webKitBundleID).xpc/Contents/MacOS/") else {
+            return nil
+        }
+        let ancestor = ancestorApp(of: pid, among: apps)
+        let candidate: NSRunningApplication?
+        if let responsiblePID = responsibilityLookup?(pid), responsiblePID > 1, responsiblePID != pid {
+            guard ancestor == nil || ancestor?.processIdentifier == responsiblePID else { return nil }
+            candidate = apps[responsiblePID]
+        } else {
+            candidate = ancestor
+        }
+        guard let candidate, candidate.bundleIdentifier == "com.apple.Safari",
+              candidate.bundleURL?.resolvingSymlinksInPath().path == systemSafariPath else { return nil }
+        return candidate
     }
 
     private static func executableURL(for pid: pid_t) -> URL? {
@@ -416,29 +586,31 @@ final class AppAudioService {
         }
     }
 
-    private static func owner(of pid: pid_t, helperBundleID bundleID: String?,
-                              among apps: [NSRunningApplication]) -> NSRunningApplication? {
-        guard let parentBundleID = parentBundleID(ofHelper: bundleID) else { return nil }
-        let candidates = apps.filter {
-            $0.bundleIdentifier == parentBundleID && $0.bundleURL?.pathExtension == "app" && !isHelper($0)
-        }
-        return instanceOwning(pid, among: candidates)
-    }
-
     private static func instanceOwning(_ pid: pid_t, among candidates: [NSRunningApplication]) -> NSRunningApplication? {
         if candidates.count <= 1 { return candidates.first }
-        // A shared bundle path can be ambiguous. Use a matching ancestor, or keep the helper
-        // isolated in its own row if macOS reparented it and we cannot verify the owner.
+        let byPID = Dictionary(uniqueKeysWithValues: candidates.map { ($0.processIdentifier, $0) })
+        return ancestorApp(of: pid, among: byPID)
+    }
+
+    private static func ancestorApp(of pid: pid_t,
+                                    among apps: [pid_t: NSRunningApplication]) -> NSRunningApplication? {
         var current = pid
+        var visited: Set<pid_t> = [pid]
         for _ in 0..<32 {
-            var info = proc_bsdinfo()
-            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-            guard proc_pidinfo(current, PROC_PIDTBSDINFO, 0, &info, size) == size,
-                  let parent = pid_t(exactly: info.pbi_ppid), parent > 1, parent != current else { return nil }
-            if let owner = candidates.first(where: { $0.processIdentifier == parent }) { return owner }
+            guard let info = processInfo(for: current),
+                  let parent = pid_t(exactly: info.pbi_ppid), parent > 1,
+                  visited.insert(parent).inserted else { return nil }
+            if let owner = apps[parent] { return owner }
             current = parent
         }
         return nil
+    }
+
+    private static func processInfo(for pid: pid_t) -> proc_bsdinfo? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return info
     }
 
     private static func parentBundleID(ofHelper bundleID: String?) -> String? {
@@ -447,9 +619,13 @@ final class AppAudioService {
         return String(bundleID[..<suffix.lowerBound])
     }
 
-    private static func isHelper(_ app: NSRunningApplication) -> Bool {
-        app.bundleIdentifier?.range(of: ".helper", options: .caseInsensitive) != nil
-            || app.bundleURL?.lastPathComponent.localizedCaseInsensitiveContains("Helper") == true
+    private static func isOwnerApp(_ app: NSRunningApplication) -> Bool {
+        guard let bundle = app.bundleURL, bundle.pathExtension == "app",
+              parentBundleID(ofHelper: app.bundleIdentifier) == nil,
+              !bundle.deletingLastPathComponent().pathComponents.contains(where: { $0.hasSuffix(".app") }) else {
+            return false
+        }
+        return true
     }
 
     private static func processObjectIDs() throws -> [AudioObjectID] {

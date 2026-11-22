@@ -77,6 +77,7 @@ final class AudioControllerModel: ObservableObject {
     private let appAudio = AppAudioService()
     private let appAudioPermission = AppAudioCapturePermission()
     private var fallbackPermissionSourceID: String?
+    private var defaultOutputUID: String?
     private struct DeviceSelection {
         let uid: String
         let direction: AudioDirection
@@ -114,6 +115,10 @@ final class AudioControllerModel: ObservableObject {
             let currentIDs = Set(sources.map(\.id)).union(appAudio.runningAppIDs)
             manuallyDisabledAppIDs.formIntersection(currentIDs)
             sessionAppLevels = sessionAppLevels.filter { currentIDs.contains($0.key) }
+            if let issue = appControlError, !issue.isCleanupFailure, !issue.offersPrivacySettings,
+               !sources.contains(where: { $0.id == issue.sourceID }) {
+                appControlError = nil
+            }
             if let selected = keyboardAppID, !sources.contains(where: { $0.id == selected }) {
                 prepareKeyboardNavigation()
             }
@@ -147,6 +152,7 @@ final class AudioControllerModel: ObservableObject {
             // A resumed stream may have arrived before its previous tap finished stopping.
             updateAppAudioRoutes()
         }
+        appAudio.onRetryReady = { [weak self] in self?.updateAppAudioRoutes() }
         appAudio.onPlaybackError = { [weak self] message in
             self?.appPlaybackError = message
         }
@@ -192,7 +198,9 @@ final class AudioControllerModel: ObservableObject {
     }
 
     private func reportAppAudioControlIssue(_ issue: AppAudioControlIssue) {
-        appControlError = issue
+        if appControlError?.message != issue.message || appControlError?.sourceID != issue.sourceID {
+            appControlError = issue
+        }
         if issue.offersPrivacySettings { appAudioPermission.markDenied() }
     }
 
@@ -491,6 +499,11 @@ final class AudioControllerModel: ObservableObject {
         }
         inputDevices = snapshot.inputs.map {
             makeDevice($0, direction: .input, isDefault: $0.uid == snapshot.defaultInputUID)
+        }
+        if defaultOutputUID != snapshot.defaultOutputUID {
+            defaultOutputUID = snapshot.defaultOutputUID
+            appAudio.defaultOutputChanged()
+            updateAppAudioRoutes()
         }
         if keyboardAppID == nil && !visibleDevices.contains(where: { $0.id == keyboardDeviceID }) {
             prepareKeyboardNavigation()

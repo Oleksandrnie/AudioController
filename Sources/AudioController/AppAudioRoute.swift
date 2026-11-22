@@ -17,7 +17,6 @@ enum AppAudioRouteError: LocalizedError {
     case unsupportedFormat
     case captureStart(OSStatus)
     case noAudio
-    case idleRoute
     case interrupted
     case cleanupFailed(String)
     case operation(String, OSStatus)
@@ -25,19 +24,18 @@ enum AppAudioRouteError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingUsageDescription: "This build lacks the system audio usage description."
-        case .sourceChanged: "The selected audio stream changed or stopped. Keep audio playing and enable its current row."
-        case .sourceRouteUnavailable: "Core Audio could not verify the app’s output. Keep audio playing and try Enable again."
-        case .sourceUsesOtherOutputs: "The app is using a different output or multiple outputs. Use the current system output to enable app volume."
+        case .sourceChanged: "The app’s audio stream changed or stopped."
+        case .sourceRouteUnavailable: "Core Audio could not verify the app’s output."
+        case .sourceUsesOtherOutputs: "App volume is available when the app plays through the current system output only."
         case .tapSelectionMismatch: "Core Audio did not confirm an isolated tap for the selected app."
-        case .outputChanged: "The output device changed. Enable app volume again on the current output."
+        case .outputChanged: "The system audio output changed."
         case .unsupportedOutput: "Select a physical output device to use app volume."
         case .unsupportedOutputLayout: "App volume requires an output device with one stereo stream."
         case .unsupportedFormat: "This app and output do not share a supported stereo PCM format."
         case .captureStart(let status) where status == kAudioDevicePermissionsError:
             "macOS returned a permissions error when starting system audio capture. Check Audio Controller under System Audio Recording Only."
         case .captureStart(let status): "Core Audio could not start the app audio route (\(status))."
-        case .noAudio: "No audio reached the tap during setup. Keep the selected app playing and try again."
-        case .idleRoute: "App audio had no signal for 10 seconds. Audio Controller released the tap."
+        case .noAudio: "No audio reached the tap during setup."
         case .interrupted: "The app audio route stopped responding."
         case .cleanupFailed(let detail): "Core Audio reported a cleanup error (\(detail)). If playback is interrupted, quit Audio Controller."
         case .operation(let step, let status): "Core Audio could not \(step) (\(status))."
@@ -156,9 +154,9 @@ final class AppAudioRoute: Sendable {
         defer { Self.closeOutput(outputUnit, buffer: buffer, cleanup: cleanup) }
         try Self.verifyPlaybackFormats(outputUnit, sampleRate: format.mSampleRate)
         try Self.check(AudioUnitInitialize(outputUnit), "initialize output playback")
-        defer { cleanup.check(AudioUnitUninitialize(outputUnit), "uninitialize output playback") }
+        defer { cleanup.check(AudioUnitUninitialize(outputUnit), "uninitialize output playback", terminal: false) }
         try Self.check(AudioOutputUnitStart(outputUnit), "start output playback")
-        defer { cleanup.check(AudioOutputUnitStop(outputUnit), "stop output playback") }
+        defer { cleanup.check(AudioOutputUnitStop(outputUnit), "stop output playback", terminal: false) }
 
         var inputProc: AudioDeviceIOProcID?
         try Self.check(AudioDeviceCreateIOProcIDWithBlock(&inputProc, captureID, nil) { _, input, _, _, _ in
@@ -207,34 +205,36 @@ final class AppAudioRoute: Sendable {
         buffer.forwarding.store(true, ordering: .releasing)
         activated()
 
-        var lastHeartbeat = clock.now
+        var lastCaptureTime = clock.now
+        var lastRenderTime = lastCaptureTime
         var lastCapture = buffer.writtenFrames.load(ordering: .acquiring)
-        var lastRender = buffer.renderCycles.load(ordering: .acquiring)
-        var signalWatchdog = AppAudioSignalWatchdog(
-            signalCount: buffer.signalBuffers.load(ordering: .acquiring), now: clock.now
-        )
+        var lastRender = buffer.forwardedCycles.load(ordering: .acquiring)
         while true {
             try await Task.sleep(for: .milliseconds(100))
             try verifyEndpoint(output, processes: processes)
             guard try Self.onlyOutputStream(on: output.id) == streamID else { throw AppAudioRouteError.outputChanged }
             let currentTapFormat = try tap.format
             guard Self.isStereoFloatPCM(currentTapFormat),
-                  currentTapFormat.mSampleRate == format.mSampleRate else {
+                  currentTapFormat.mSampleRate == format.mSampleRate,
+                  try output.nominalSampleRate == format.mSampleRate else {
                 throw AppAudioRouteError.outputChanged
             }
             try Self.verifyPlaybackFormats(outputUnit, sampleRate: format.mSampleRate)
             if buffer.failed.load(ordering: .acquiring) { throw AppAudioRouteError.interrupted }
             let captured = buffer.writtenFrames.load(ordering: .acquiring)
-            let rendered = buffer.renderCycles.load(ordering: .acquiring)
-            if captured != lastCapture, rendered != lastRender {
+            let rendered = buffer.forwardedCycles.load(ordering: .acquiring)
+            let now = clock.now
+            // Zero-valued audio is valid. Only count lost capture or playback progress as a fault.
+            if captured != lastCapture {
                 lastCapture = captured
-                lastRender = rendered
-                lastHeartbeat = clock.now
-            } else if clock.now - lastHeartbeat > .seconds(1) {
-                throw AppAudioRouteError.interrupted
+                lastCaptureTime = now
             }
-            if signalWatchdog.hasExpired(signalCount: buffer.signalBuffers.load(ordering: .acquiring), now: clock.now) {
-                throw AppAudioRouteError.idleRoute
+            if rendered != lastRender {
+                lastRender = rendered
+                lastRenderTime = now
+            }
+            if now - lastCaptureTime > .seconds(1) || now - lastRenderTime > .seconds(1) {
+                throw AppAudioRouteError.interrupted
             }
         }
     }
@@ -277,12 +277,13 @@ final class AppAudioRoute: Sendable {
     private func waitForInitialEndpoint(
         _ output: AudioHardwareDevice, processes: [(object: AudioHardwareProcess, pid: pid_t)]
     ) async throws {
-        for _ in 0..<3 {
+        for _ in 0..<10 {
             do {
                 try verifyEndpoint(output, processes: processes)
                 return
-            } catch AppAudioRouteError.sourceRouteUnavailable {
-                try await Task.sleep(for: .milliseconds(50))
+            } catch AppAudioRouteError.sourceRouteUnavailable, AppAudioRouteError.sourceUsesOtherOutputs {
+                // A client can take a moment to move to the new default output.
+                try await Task.sleep(for: .milliseconds(100))
             }
         }
         try verifyEndpoint(output, processes: processes)
@@ -423,31 +424,20 @@ final class AppAudioRoute: Sendable {
 
 }
 
-private struct AppAudioSignalWatchdog {
-    private var lastSignalCount: Int
-    private var lastSignalTime: ContinuousClock.Instant
-
-    init(signalCount: Int, now: ContinuousClock.Instant) {
-        lastSignalCount = signalCount
-        lastSignalTime = now
-    }
-
-    mutating func hasExpired(signalCount: Int, now: ContinuousClock.Instant) -> Bool {
-        if signalCount != lastSignalCount {
-            lastSignalCount = signalCount
-            lastSignalTime = now
-        }
-        return now - lastSignalTime >= .seconds(10)
-    }
-}
-
 private final class AppAudioRouteCleanup {
     private static let logger = Logger(subsystem: "com.oleksandr.AudioController", category: "AppAudio")
     private(set) var failures: [String] = []
     var summary: String { failures.joined(separator: ", ") }
 
-    func check(_ status: OSStatus, _ step: String) {
-        if status != noErr { record("\(step) (\(status))") }
+    func check(_ status: OSStatus, _ step: String, terminal: Bool = true) {
+        guard status != noErr else { return }
+        let failure = "\(step) (\(status))"
+        if terminal {
+            record(failure)
+        } else {
+            // These playback steps are followed by disposal, which reports its own failure.
+            Self.logger.warning("Core Audio could not \(failure, privacy: .public).")
+        }
     }
 
     func record(_ failure: String) {
@@ -467,10 +457,12 @@ private final class AppAudioPCMBuffer: @unchecked Sendable {
     let writtenFrames = Atomic<Int>(0)
     private let readFrames = Atomic<Int>(0)
     let renderCycles = Atomic<Int>(0)
+    let forwardedCycles = Atomic<Int>(0)
     let signalBuffers = Atomic<Int>(0)
     let forwarding = Atomic<Bool>(false)
     let failed = Atomic<Bool>(false)
     private var fraction = 0.0
+    private var rebuffering = false
     private var renderGain: Float
 
     init(targetFrames: Int, route: AppAudioRoute) {
@@ -553,15 +545,19 @@ private final class AppAudioPCMBuffer: @unchecked Sendable {
         }
 
         let available = written - first
+        if rebuffering && available < targetFrames { return }
         // Keep the tap and hardware clocks aligned by making small read-rate corrections.
         let error = Double(available - targetFrames) / Double(targetFrames)
         let step = 1 + min(max(error * 0.002, -0.003), 0.003)
         let last = fraction + Double(frames - 1) * step
         let advanced = fraction + Double(frames) * step
         guard Int(last) + 1 < available, Int(advanced) <= available else {
-            failed.store(true, ordering: .releasing)
+            // Let a short capture gap refill the buffer. A persistent stall is handled off the audio thread.
+            fraction = 0
+            rebuffering = true
             return
         }
+        rebuffering = false
         let destination = data.assumingMemoryBound(to: Float.self)
         let targetGain = route.level
         let gainStep = (targetGain - renderGain) / Float(frames)
@@ -581,5 +577,6 @@ private final class AppAudioPCMBuffer: @unchecked Sendable {
         let consumed = Int(advanced)
         fraction = advanced - Double(consumed)
         readFrames.store(first + consumed, ordering: .releasing)
+        forwardedCycles.wrappingAdd(1, ordering: .releasing)
     }
 }
