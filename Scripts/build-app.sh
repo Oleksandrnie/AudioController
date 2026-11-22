@@ -60,6 +60,8 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
     <key>LSMinimumSystemVersion</key><string>27.2.1</string>
     <key>LSUIElement</key><true/>
+    <key>NSAppleEventsUsageDescription</key><string>Audio Controller uses Automation to pause and resume playback in Music when you choose a playback action.</string>
+    <key>NSAudioCaptureUsageDescription</key><string>Audio Controller uses system audio from the app you select to adjust its volume.</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>

@@ -285,7 +285,18 @@ final class CoreAudioService {
             property.readBytes(size: &actualSize, into: bytes.baseAddress!)
         }
         guard status == noErr, actualSize <= size, Int(actualSize).isMultiple(of: stride) else { return [] }
-        return Array(ids.prefix(Int(actualSize) / stride))
+        return ids.prefix(Int(actualSize) / stride).filter { !isPrivateAggregate($0) }
+    }
+
+    private func isPrivateAggregate(_ id: AudioDeviceID) -> Bool {
+        // Core Audio exposes private tap aggregates to their creator. Exclude only
+        // aggregates explicitly marked private so public virtual devices remain selectable.
+        guard Property(id, kAudioObjectPropertyClass).read(AudioClassID(0)) == kAudioAggregateDeviceClassID,
+              let result = Property(id, kAudioAggregateDevicePropertyComposition)
+                .read(nil as Unmanaged<CFDictionary>?),
+              let composition = result else { return false }
+        let dictionary = composition.takeRetainedValue() as NSDictionary
+        return (dictionary[kAudioAggregateDeviceIsPrivateKey] as? NSNumber)?.intValue == 1
     }
 
     private func channelCount(_ property: Property) -> Int {

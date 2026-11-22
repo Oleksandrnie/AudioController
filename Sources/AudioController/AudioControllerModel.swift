@@ -1,3 +1,4 @@
+import AppKit
 import CoreAudio
 import Foundation
 import SwiftUI
@@ -34,6 +35,8 @@ struct AudioDevice: Identifiable {
     var accent: Color
 
     var supportsLevelControl: Bool { level != nil && canSetLevel }
+    var managementID: String { "\(direction == .input ? "input" : "output"):\(id)" }
+    var displaySymbol: String { symbol == "hifispeaker.fill" ? "speaker.wave.2.fill" : symbol }
 }
 
 @MainActor
@@ -42,15 +45,60 @@ final class AudioControllerModel: ObservableObject {
         didSet { if section != oldValue { prepareKeyboardNavigation() } }
     }
     @Published private(set) var keyboardDeviceID: String?
+    @Published private(set) var keyboardAppID: String?
+    @Published private(set) var keyboardFocusRequest = 0
     @Published var showingSettings = false
-    @Published var launchAtLogin = false
-    @Published var rememberLevels = true
-    @Published var pinMicrophone = false
+    @Published private(set) var launchAtLoginStatus: LaunchAtLoginService.Status = .notRegistered
+    @Published private(set) var launchAtLoginError: String?
     @Published private(set) var outputDevices: [AudioDevice] = []
     @Published private(set) var inputDevices: [AudioDevice] = []
+    @Published private(set) var appSources: [AppAudioSource] = []
+    @Published private(set) var appDiscoveryIssue: String?
+    @Published private(set) var appControlError: AppAudioControlIssue?
+    @Published private(set) var appPlaybackError: String?
+    @Published private(set) var controlledAppIDs = Set<String>()
+    @Published private(set) var pendingAppIDs = Set<String>()
+    @Published private(set) var stoppingAppIDs = Set<String>()
+    @Published private(set) var appAudioPermissionSourceID: String?
+    @Published private(set) var appAudioPermissionSourceName: String?
+    @Published private var savedAppLevels = (UserDefaults.standard.dictionary(forKey: "appAudioLevels") as? [String: Double] ?? [:])
+        .filter { !$0.key.hasPrefix("pid:") }
+    @Published private var sessionAppLevels: [String: Double] = [:]
+    var canControlAppVolume: Bool { appAudio.canControlVolume }
+    var appAudioPermissionState: AppAudioPermissionState {
+        .observed(captureActive: !controlledAppIDs.isEmpty, capturePending: !pendingAppIDs.isEmpty,
+                  needsSettings: selectedSourceNeedsAudioPrivacySettings)
+    }
+
+    var selectedAppAudioPermissionState: AppAudioPermissionState {
+        guard let id = appAudioPermissionSourceID else { return appAudioPermissionState }
+        return .observed(captureActive: controlledAppIDs.contains(id), capturePending: pendingAppIDs.contains(id),
+                         needsSettings: selectedSourceNeedsAudioPrivacySettings)
+    }
+
+    private var selectedSourceNeedsAudioPrivacySettings: Bool {
+        guard let appControlError else { return false }
+        return appControlError.sourceID == appAudioPermissionSourceID && appControlError.offersPrivacySettings
+    }
+
+    var appVolumeUnavailableReason: String {
+        AppAudioRouteError.missingUsageDescription.localizedDescription
+    }
+
+    var appAudioPermissionSource: AppAudioSource? {
+        appSources.first { $0.id == appAudioPermissionSourceID }
+    }
+
+    func selectAppAudioPermissionSource(_ source: AppAudioSource) {
+        appAudioPermissionSourceID = source.id
+        appAudioPermissionSourceName = source.name
+    }
     @Published var errorMessage: String?
+    @Published private(set) var hiddenDeviceKeys = Set(UserDefaults.standard.stringArray(forKey: "hiddenAudioDeviceKeys") ?? [])
+    @Published private(set) var pinnedDeviceKeys = Set(UserDefaults.standard.stringArray(forKey: "pinnedAudioDeviceKeys") ?? [])
 
     private let service = CoreAudioService()
+    private let appAudio = AppAudioService()
     private struct DeviceSelection {
         let uid: String
         let direction: AudioDirection
@@ -70,11 +118,129 @@ final class AudioControllerModel: ObservableObject {
             self?.apply(snapshot)
         }
         service.start()
+        appAudio.onChange = { [weak self] sources in
+            self?.appSources = sources
+            if let selected = self?.keyboardAppID, !sources.contains(where: { $0.id == selected }) {
+                self?.prepareKeyboardNavigation()
+            }
+        }
+        appAudio.onDiscoveryIssueChange = { [weak self] issue in
+            self?.appDiscoveryIssue = issue
+        }
+        appAudio.onControlChange = { [weak self] in
+            guard let self else { return }
+            controlledAppIDs = appAudio.controlledIDs
+            pendingAppIDs = appAudio.pendingIDs
+            stoppingAppIDs = appAudio.stoppingIDs
+            sessionAppLevels = sessionAppLevels.filter {
+                controlledAppIDs.contains($0.key) || pendingAppIDs.contains($0.key)
+            }
+        }
+        appAudio.onControlError = { [weak self] issue in
+            self?.reportAppAudioControlIssue(issue)
+        }
+        appAudio.onPlaybackError = { [weak self] message in
+            self?.appPlaybackError = message
+        }
+        appAudio.start()
+    }
+
+    func enableAppVolume(for source: AppAudioSource) {
+        selectAppAudioPermissionSource(source)
+        appControlError = nil
+        do {
+            let level = appLevel(for: source)
+            try appAudio.enable(source, level: level)
+            if pendingAppIDs.contains(source.id) {
+                sessionAppLevels[source.id] = level
+            }
+        } catch {
+            reportAppAudioControlIssue(AppAudioControlIssue(error, source: source))
+        }
+    }
+
+    private func reportAppAudioControlIssue(_ issue: AppAudioControlIssue) {
+        if issue.offersPrivacySettings {
+            appAudioPermissionSourceID = issue.sourceID
+            appAudioPermissionSourceName = issue.sourceName
+        }
+        appControlError = issue
+    }
+
+    func disableAppVolume(for source: AppAudioSource) { appAudio.disable(source.id) }
+
+    func performPlaybackAction(for source: AppAudioSource) {
+        appPlaybackError = nil
+        if source.playbackAction == .automationSettings {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Automation") {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+        appAudio.performPlaybackAction(for: source)
+    }
+
+    func requestSystemAudioPermission(for source: AppAudioSource) { enableAppVolume(for: source) }
+
+    func openAudioPrivacySettings() {
+        let privacyPane = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+        if let url = URL(string: privacyPane + "?Privacy_AudioCapture"), NSWorkspace.shared.open(url) {
+            return
+        }
+        if let fallback = URL(string: privacyPane + "?Privacy") {
+            NSWorkspace.shared.open(fallback)
+        }
+    }
+
+    func appLevel(for source: AppAudioSource) -> Double {
+        let level = sessionAppLevels[source.id] ?? source.persistentLevelID.flatMap { savedAppLevels[$0] } ?? 1
+        return level.isFinite ? min(max(level, 0), 1) : 1
+    }
+
+    func setAppLevel(_ level: Double, for source: AppAudioSource) {
+        guard level.isFinite, controlledAppIDs.contains(source.id) else { return }
+        let clamped = min(max(level, 0), 1)
+        sessionAppLevels[source.id] = clamped
+        if let persistentID = source.persistentLevelID {
+            savedAppLevels[persistentID] = clamped
+            UserDefaults.standard.set(savedAppLevels, forKey: "appAudioLevels")
+        }
+        appAudio.setLevel(clamped, for: source.id)
+    }
+
+    func refreshLaunchAtLogin() {
+        let current = LaunchAtLoginService.status
+        if current != launchAtLoginStatus { launchAtLoginError = nil }
+        launchAtLoginStatus = current
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        launchAtLoginError = nil
+        do {
+            launchAtLoginStatus = try LaunchAtLoginService.setEnabled(enabled)
+        } catch {
+            refreshLaunchAtLogin()
+            launchAtLoginError = error.localizedDescription
+        }
+    }
+
+    func openLoginItemsSettings() {
+        LaunchAtLoginService.openLoginItemsSettings()
     }
 
     var visibleDevices: [AudioDevice] {
-        section == .output ? outputDevices : inputDevices
+        let devices = section == .output ? outputDevices : inputDevices
+        return devices.enumerated()
+            .filter { !hiddenDeviceKeys.contains(preferenceKey(for: $0.element)) }
+            .sorted { lhs, rhs in
+                let lhsPinned = pinnedDeviceKeys.contains(preferenceKey(for: lhs.element))
+                let rhsPinned = pinnedDeviceKeys.contains(preferenceKey(for: rhs.element))
+                return lhsPinned == rhsPinned ? lhs.offset < rhs.offset : lhsPinned
+            }
+            .map(\.element)
     }
+
+    var managementDevices: [AudioDevice] { outputDevices + inputDevices }
 
     var activeOutputName: String {
         outputDevices.first(where: \.isDefault)?.name ?? "No output device"
@@ -94,26 +260,122 @@ final class AudioControllerModel: ObservableObject {
 
     func refreshDevices() {
         service.refresh()
+        appAudio.refresh()
+    }
+
+    func shutdown() {
+        appAudio.stop()
+        service.stop()
     }
 
     func prepareKeyboardNavigation() {
-        keyboardDeviceID = (visibleDevices.first(where: \.isDefault) ?? visibleDevices.first)?.id
+        let devices = visibleDevices
+        let initialDevice = devices.first(where: \.isDefault) ?? devices.first
+        keyboardDeviceID = initialDevice?.id
+        keyboardAppID = initialDevice == nil && section == .output ? appSources.first?.id : nil
+    }
+
+    func requestDeviceListFocus() {
+        keyboardFocusRequest &+= 1
+    }
+
+    func isHidden(_ device: AudioDevice) -> Bool {
+        hiddenDeviceKeys.contains(preferenceKey(for: device))
+    }
+
+    func isPinned(_ device: AudioDevice) -> Bool {
+        pinnedDeviceKeys.contains(preferenceKey(for: device))
+    }
+
+    func toggleVisibility(of device: AudioDevice) {
+        var next = hiddenDeviceKeys
+        let key = preferenceKey(for: device)
+        if next.contains(key) {
+            next.remove(key)
+        } else {
+            next.insert(key)
+        }
+        hiddenDeviceKeys = next
+        UserDefaults.standard.set(next.sorted(), forKey: "hiddenAudioDeviceKeys")
+        if keyboardAppID == nil && !visibleDevices.contains(where: { $0.id == keyboardDeviceID }) {
+            prepareKeyboardNavigation()
+        }
+    }
+
+    func togglePin(of device: AudioDevice) {
+        var next = pinnedDeviceKeys
+        let key = preferenceKey(for: device)
+        if next.contains(key) {
+            next.remove(key)
+        } else {
+            next.insert(key)
+        }
+        pinnedDeviceKeys = next
+        UserDefaults.standard.set(next.sorted(), forKey: "pinnedAudioDeviceKeys")
+    }
+
+    private func preferenceKey(for device: AudioDevice) -> String {
+        "\(device.direction == .input ? "input" : "output"):\(device.id)"
     }
 
     func moveKeyboardFocus(by offset: Int) {
-        guard let device = keyboardDevice,
-              let index = visibleDevices.firstIndex(where: { $0.id == device.id }) else { return }
-        keyboardDeviceID = visibleDevices[min(max(index + offset, 0), visibleDevices.count - 1)].id
+        let devices = visibleDevices
+        let deviceCount = devices.count
+        let apps = section == .output ? appSources : []
+        let count = deviceCount + apps.count
+        guard count > 0 else { return }
+        let currentIndex: Int?
+        if let keyboardAppID, let index = apps.firstIndex(where: { $0.id == keyboardAppID }) {
+            currentIndex = deviceCount + index
+        } else {
+            currentIndex = devices.firstIndex(where: { $0.id == keyboardDeviceID })
+        }
+        let next = currentIndex.map { min(max($0 + offset, 0), count - 1) } ?? 0
+        if next < deviceCount {
+            keyboardDeviceID = devices[next].id
+            keyboardAppID = nil
+        } else {
+            keyboardDeviceID = nil
+            keyboardAppID = apps[next - deviceCount].id
+        }
     }
 
-    func selectKeyboardDevice() {
-        guard let device = keyboardDevice, device.canBeDefault else { return }
+    func selectKeyboardDevice() -> Bool {
+        if let keyboardAppID {
+            guard section == .output,
+                  let app = appSources.first(where: { $0.id == keyboardAppID }) else { return false }
+            if app.processIDs.isEmpty {
+                guard app.playbackAction == .resume else { return false }
+                performPlaybackAction(for: app)
+                return true
+            }
+            guard !stoppingAppIDs.contains(app.id) else { return false }
+            if controlledAppIDs.contains(app.id) || pendingAppIDs.contains(app.id) {
+                disableAppVolume(for: app)
+            } else if canControlAppVolume {
+                enableAppVolume(for: app)
+            } else {
+                return false
+            }
+            return true
+        }
+        guard let device = keyboardDevice, device.canBeDefault else { return false }
         select(device)
+        return true
     }
 
-    func adjustKeyboardLevel(by offset: Double) {
-        guard let device = keyboardDevice, device.supportsLevelControl, let level = device.level else { return }
+    func adjustKeyboardLevel(by offset: Double) -> Bool {
+        if let keyboardAppID {
+            guard section == .output,
+                  let app = appSources.first(where: { $0.id == keyboardAppID }),
+                  canControlAppVolume,
+                  controlledAppIDs.contains(app.id) else { return false }
+            setAppLevel(appLevel(for: app) + offset, for: app)
+            return true
+        }
+        guard let device = keyboardDevice, device.supportsLevelControl, let level = device.level else { return false }
         setLevel(min(max(level + offset, 0), 1), for: device)
+        return true
     }
 
     func select(_ device: AudioDevice) {
@@ -189,7 +451,7 @@ final class AudioControllerModel: ObservableObject {
         inputDevices = snapshot.inputs.map {
             makeDevice($0, direction: .input, isDefault: $0.uid == snapshot.defaultInputUID)
         }
-        if !visibleDevices.contains(where: { $0.id == keyboardDeviceID }) {
+        if keyboardAppID == nil && !visibleDevices.contains(where: { $0.id == keyboardDeviceID }) {
             prepareKeyboardNavigation()
         }
     }
@@ -222,7 +484,7 @@ final class AudioControllerModel: ObservableObject {
         let normalizedName = endpoint.name.lowercased()
         if normalizedName.contains("airpod") { return "airpodspro" }
         if direction == .input { return "mic.fill" }
-        if normalizedName.contains("speaker") || endpoint.transportType == kAudioDeviceTransportTypeBuiltIn {
+        if endpoint.transportType == kAudioDeviceTransportTypeBuiltIn {
             return "laptopcomputer.speaker"
         }
         if endpoint.transportType == kAudioDeviceTransportTypeBluetooth ||
