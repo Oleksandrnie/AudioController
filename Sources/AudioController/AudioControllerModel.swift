@@ -56,42 +56,18 @@ final class AudioControllerModel: ObservableObject {
     @Published private(set) var appDiscoveryIssue: String?
     @Published private(set) var appControlError: AppAudioControlIssue?
     @Published private(set) var appPlaybackError: String?
+    @Published private(set) var appAudioPermissionStatus: AppAudioPermissionState = .unknown
     @Published private(set) var controlledAppIDs = Set<String>()
     @Published private(set) var pendingAppIDs = Set<String>()
     @Published private(set) var stoppingAppIDs = Set<String>()
-    @Published private(set) var appAudioPermissionSourceID: String?
-    @Published private(set) var appAudioPermissionSourceName: String?
+    @Published private(set) var manuallyDisabledAppIDs = Set<String>()
     @Published private var savedAppLevels = (UserDefaults.standard.dictionary(forKey: "appAudioLevels") as? [String: Double] ?? [:])
         .filter { !$0.key.hasPrefix("pid:") }
     @Published private var sessionAppLevels: [String: Double] = [:]
     var canControlAppVolume: Bool { appAudio.canControlVolume }
-    var appAudioPermissionState: AppAudioPermissionState {
-        .observed(captureActive: !controlledAppIDs.isEmpty, capturePending: !pendingAppIDs.isEmpty,
-                  needsSettings: selectedSourceNeedsAudioPrivacySettings)
-    }
-
-    var selectedAppAudioPermissionState: AppAudioPermissionState {
-        guard let id = appAudioPermissionSourceID else { return appAudioPermissionState }
-        return .observed(captureActive: controlledAppIDs.contains(id), capturePending: pendingAppIDs.contains(id),
-                         needsSettings: selectedSourceNeedsAudioPrivacySettings)
-    }
-
-    private var selectedSourceNeedsAudioPrivacySettings: Bool {
-        guard let appControlError else { return false }
-        return appControlError.sourceID == appAudioPermissionSourceID && appControlError.offersPrivacySettings
-    }
 
     var appVolumeUnavailableReason: String {
         AppAudioRouteError.missingUsageDescription.localizedDescription
-    }
-
-    var appAudioPermissionSource: AppAudioSource? {
-        appSources.first { $0.id == appAudioPermissionSourceID }
-    }
-
-    func selectAppAudioPermissionSource(_ source: AppAudioSource) {
-        appAudioPermissionSourceID = source.id
-        appAudioPermissionSourceName = source.name
     }
     @Published var errorMessage: String?
     @Published private(set) var hiddenDeviceKeys = Set(UserDefaults.standard.stringArray(forKey: "hiddenAudioDeviceKeys") ?? [])
@@ -99,6 +75,8 @@ final class AudioControllerModel: ObservableObject {
 
     private let service = CoreAudioService()
     private let appAudio = AppAudioService()
+    private let appAudioPermission = AppAudioCapturePermission()
+    private var fallbackPermissionSourceID: String?
     private struct DeviceSelection {
         let uid: String
         let direction: AudioDirection
@@ -114,15 +92,32 @@ final class AudioControllerModel: ObservableObject {
     private var selectionTimeouts: [AudioDirection: Task<Void, Never>] = [:]
 
     init() {
+        appAudioPermissionStatus = appAudioPermission.status
+        appAudioPermission.onChange = { [weak self] status in
+            guard let self else { return }
+            appAudioPermissionStatus = status
+            if status == .authorized {
+                if appControlError?.offersPrivacySettings == true { appControlError = nil }
+                appAudio.allowRetries()
+                enableAppAudioForActiveSources()
+            } else if status == .denied || status == .unknown {
+                for id in controlledAppIDs.union(pendingAppIDs) { appAudio.disable(id) }
+            }
+        }
         service.onChange = { [weak self] snapshot in
             self?.apply(snapshot)
         }
         service.start()
         appAudio.onChange = { [weak self] sources in
-            self?.appSources = sources
-            if let selected = self?.keyboardAppID, !sources.contains(where: { $0.id == selected }) {
-                self?.prepareKeyboardNavigation()
+            guard let self else { return }
+            appSources = sources
+            let currentIDs = Set(sources.map(\.id)).union(appAudio.runningAppIDs)
+            manuallyDisabledAppIDs.formIntersection(currentIDs)
+            sessionAppLevels = sessionAppLevels.filter { currentIDs.contains($0.key) }
+            if let selected = keyboardAppID, !sources.contains(where: { $0.id == selected }) {
+                prepareKeyboardNavigation()
             }
+            updateAppAudioRoutes()
         }
         appAudio.onDiscoveryIssueChange = { [weak self] issue in
             self?.appDiscoveryIssue = issue
@@ -132,12 +127,25 @@ final class AudioControllerModel: ObservableObject {
             controlledAppIDs = appAudio.controlledIDs
             pendingAppIDs = appAudio.pendingIDs
             stoppingAppIDs = appAudio.stoppingIDs
-            sessionAppLevels = sessionAppLevels.filter {
-                controlledAppIDs.contains($0.key) || pendingAppIDs.contains($0.key)
+            if let issue = appControlError, controlledAppIDs.contains(issue.sourceID) {
+                appControlError = nil
+            }
+            if let id = fallbackPermissionSourceID, controlledAppIDs.contains(id) {
+                fallbackPermissionSourceID = nil
+                appAudioPermission.markAuthorized()
             }
         }
         appAudio.onControlError = { [weak self] issue in
             self?.reportAppAudioControlIssue(issue)
+        }
+        appAudio.onRouteFinished = { [weak self] id in
+            guard let self else { return }
+            if fallbackPermissionSourceID == id {
+                fallbackPermissionSourceID = nil
+                appAudioPermission.endCaptureRequest()
+            }
+            // A resumed stream may have arrived before its previous tap finished stopping.
+            updateAppAudioRoutes()
         }
         appAudio.onPlaybackError = { [weak self] message in
             self?.appPlaybackError = message
@@ -145,29 +153,53 @@ final class AudioControllerModel: ObservableObject {
         appAudio.start()
     }
 
+    private func requestAppAudioPermission(for source: AppAudioSource) {
+        guard appAudioPermissionStatus == .unknown, appAudio.canEnableCurrent(source) else { return }
+        if !appAudioPermission.request() {
+            fallbackPermissionSourceID = source.id
+            appAudioPermission.beginCaptureRequest()
+            appAudio.enableCurrent(source, level: appLevel(for: source))
+        }
+    }
+
+    private func updateAppAudioRoutes() {
+        if appAudioPermissionStatus == .authorized {
+            enableAppAudioForActiveSources()
+        } else if appAudioPermissionStatus == .unknown,
+                  let source = appSources.first(where: {
+                      !manuallyDisabledAppIDs.contains($0.id) && appAudio.canEnableCurrent($0)
+                  }) {
+            requestAppAudioPermission(for: source)
+        }
+    }
+
+    private func enableAppAudioForActiveSources() {
+        guard appAudioPermissionStatus == .authorized, appAudio.canControlVolume else { return }
+        for source in appSources where !source.processPIDs.isEmpty && !manuallyDisabledAppIDs.contains(source.id) {
+            appAudio.enableCurrent(source, level: appLevel(for: source))
+        }
+    }
+
     func enableAppVolume(for source: AppAudioSource) {
-        selectAppAudioPermissionSource(source)
+        manuallyDisabledAppIDs.remove(source.id)
         appControlError = nil
-        do {
-            let level = appLevel(for: source)
-            try appAudio.enable(source, level: level)
-            if pendingAppIDs.contains(source.id) {
-                sessionAppLevels[source.id] = level
-            }
-        } catch {
-            reportAppAudioControlIssue(AppAudioControlIssue(error, source: source))
+        appAudio.allowRetry(for: source.id)
+        switch appAudioPermissionStatus {
+        case .authorized: appAudio.enableCurrent(source, level: appLevel(for: source))
+        case .unknown: requestAppAudioPermission(for: source)
+        case .requesting, .denied: break
         }
     }
 
     private func reportAppAudioControlIssue(_ issue: AppAudioControlIssue) {
-        if issue.offersPrivacySettings {
-            appAudioPermissionSourceID = issue.sourceID
-            appAudioPermissionSourceName = issue.sourceName
-        }
         appControlError = issue
+        if issue.offersPrivacySettings { appAudioPermission.markDenied() }
     }
 
-    func disableAppVolume(for source: AppAudioSource) { appAudio.disable(source.id) }
+    func disableAppVolume(for source: AppAudioSource) {
+        manuallyDisabledAppIDs.insert(source.id)
+        appAudio.disable(source.id)
+    }
 
     func performPlaybackAction(for source: AppAudioSource) {
         appPlaybackError = nil
@@ -180,7 +212,15 @@ final class AudioControllerModel: ObservableObject {
         appAudio.performPlaybackAction(for: source)
     }
 
-    func requestSystemAudioPermission(for source: AppAudioSource) { enableAppVolume(for: source) }
+    func retryAppAudioControl() {
+        appAudioPermission.refresh()
+        appAudioPermission.allowCaptureRetry()
+        guard appAudioPermissionStatus != .denied else { return }
+        appControlError = nil
+        appAudio.allowRetries()
+        appAudio.refresh()
+        updateAppAudioRoutes()
+    }
 
     func openAudioPrivacySettings() {
         let privacyPane = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
@@ -260,6 +300,7 @@ final class AudioControllerModel: ObservableObject {
 
     func refreshDevices() {
         service.refresh()
+        appAudioPermission.refresh()
         appAudio.refresh()
     }
 

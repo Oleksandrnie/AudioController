@@ -66,7 +66,7 @@ final class AppAudioPlaybackService {
         poll = Task.detached { [weak self] in
             var results: [String: MusicPlayback.State] = [:]
             for target in query where !Task.isCancelled {
-                results[target.id] = (try? MusicPlayback.state(of: target)) ?? .idle
+                results[target.id] = try? MusicPlayback.state(of: target)
             }
             await self?.apply(results, revision: revision)
         }
@@ -83,7 +83,7 @@ final class AppAudioPlaybackService {
             } catch is CancellationError {
                 await self?.finish(id, state: nil)
             } catch {
-                let state: MusicPlayback.State = (error as? MusicPlayback.Failure) == .notAllowed ? .denied : .idle
+                let state = MusicPlayback.authorizationState(for: error) ?? (action == .allow ? .idle : nil)
                 await self?.finish(id, state: state, error: "\(target.name) · \(error.localizedDescription)")
             }
         }
@@ -130,6 +130,7 @@ private enum MusicPlayback {
     enum Failure: LocalizedError, Equatable {
         case targetChanged
         case notAllowed
+        case consentRequired
         case invalidReply
         case playbackUnconfirmed
         case appleEvent(OSStatus)
@@ -137,7 +138,8 @@ private enum MusicPlayback {
         var errorDescription: String? {
             switch self {
             case .targetChanged: "This Music instance is no longer available."
-            case .notAllowed: "Allow Audio Controller to control Music in Privacy & Security → Automation."
+            case .notAllowed, .consentRequired:
+                "Allow Audio Controller to control Music in Privacy & Security → Automation."
             case .invalidReply: "Music returned an unrecognized player state."
             case .playbackUnconfirmed: "Music did not confirm the requested playback change."
             case .appleEvent(let status): "Music could not complete the playback request (\(status))."
@@ -154,26 +156,27 @@ private enum MusicPlayback {
     private static let play: AEEventID = 0x506c6179 // Play
 
     static func state(of target: AppAudioPlaybackTarget) throws -> State {
-        let address = try validatedAddress(target)
-        let status = AEDeterminePermissionToAutomateTarget(address.aeDesc, AEEventClass(kAECoreSuite),
-                                                            AEEventID(kAEGetData), false)
-        switch status {
-        case noErr: return try readState(target)
-        case OSStatus(errAEEventWouldRequireUserConsent): return .needsAuthorization
-        case OSStatus(errAEEventNotPermitted): return .denied
-        default: throw Failure.appleEvent(status)
+        do {
+            return try readState(target)
+        } catch {
+            if let state = authorizationState(for: error) { return state }
+            throw error
+        }
+    }
+
+    static func authorizationState(for error: Error) -> State? {
+        switch error as? Failure {
+        case .consentRequired: return .needsAuthorization
+        case .notAllowed: return .denied
+        default: return nil
         }
     }
 
     static func perform(_ action: AppAudioPlaybackAction, on target: AppAudioPlaybackTarget) async throws -> State {
         try Task.checkCancellation()
         if action == .allow {
-            let address = try validatedAddress(target)
-            let status = AEDeterminePermissionToAutomateTarget(address.aeDesc, AEEventClass(kAECoreSuite),
-                                                                AEEventID(kAEGetData), true)
-            try check(status)
-            try Task.checkCancellation()
-            return try readState(target)
+            // Prompt for the same Music event used by polling and transport verification.
+            return try readState(target, mayPromptForConsent: true)
         }
 
         let current = try readState(target)
@@ -195,7 +198,7 @@ private enum MusicPlayback {
         }
     }
 
-    private static func readState(_ target: AppAudioPlaybackTarget) throws -> State {
+    private static func readState(_ target: AppAudioPlaybackTarget, mayPromptForConsent: Bool = false) throws -> State {
         let record = NSAppleEventDescriptor.record()
         record.setDescriptor(NSAppleEventDescriptor(typeCode: OSType(cProperty)), forKeyword: AEKeyword(keyAEDesiredClass))
         record.setDescriptor(NSAppleEventDescriptor(enumCode: OSType(formPropertyID)), forKeyword: AEKeyword(keyAEKeyForm))
@@ -204,7 +207,8 @@ private enum MusicPlayback {
         guard let property = record.coerce(toDescriptorType: DescType(typeObjectSpecifier)) else {
             throw Failure.invalidReply
         }
-        let reply = try send(AEEventClass(kAECoreSuite), id: AEEventID(kAEGetData), to: target, object: property)
+        let reply = try send(AEEventClass(kAECoreSuite), id: AEEventID(kAEGetData), to: target,
+                             object: property, mayPromptForConsent: mayPromptForConsent)
         guard let result = reply.paramDescriptor(forKeyword: AEKeyword(keyDirectObject)),
               result.descriptorType == DescType(typeEnumerated) else { throw Failure.invalidReply }
         switch result.enumCodeValue {
@@ -216,15 +220,17 @@ private enum MusicPlayback {
 
     private static func send(
         _ eventClass: AEEventClass, id: AEEventID, to target: AppAudioPlaybackTarget,
-        object: NSAppleEventDescriptor? = nil
+        object: NSAppleEventDescriptor? = nil, mayPromptForConsent: Bool = false
     ) throws -> NSAppleEventDescriptor {
         let address = try validatedAddress(target)
         let event = NSAppleEventDescriptor(eventClass: eventClass, eventID: id, targetDescriptor: address,
                                            returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
         if let object { event.setParam(object, forKeyword: AEKeyword(keyDirectObject)) }
         var reply = AppleEvent()
-        let mode = AESendMode(kAEWaitReply | kAENeverInteract | kAEDontRecord | kAEDoNotPromptForUserConsent)
-        try check(AESendMessage(event.aeDesc, &reply, mode, 120))
+        var mode = AESendMode(kAEWaitReply | kAENeverInteract | kAEDontRecord)
+        if !mayPromptForConsent { mode |= AESendMode(kAEDoNotPromptForUserConsent) }
+        let timeout = mayPromptForConsent ? Int(kAEDefaultTimeout) : 120
+        try check(AESendMessage(event.aeDesc, &reply, mode, timeout))
         let result = NSAppleEventDescriptor(aeDescNoCopy: &reply)
         if let error = result.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber)) {
             try check(OSStatus(error.int32Value))
@@ -243,7 +249,8 @@ private enum MusicPlayback {
     private static func check(_ status: OSStatus) throws {
         switch status {
         case noErr: return
-        case OSStatus(errAEEventNotPermitted), OSStatus(errAEEventWouldRequireUserConsent): throw Failure.notAllowed
+        case OSStatus(errAEEventNotPermitted): throw Failure.notAllowed
+        case OSStatus(errAEEventWouldRequireUserConsent): throw Failure.consentRequired
         default: throw Failure.appleEvent(status)
         }
     }

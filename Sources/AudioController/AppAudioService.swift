@@ -33,15 +33,79 @@ struct AppAudioControlIssue: Equatable, Sendable {
 }
 
 enum AppAudioPermissionState: Equatable, Sendable {
-    case requestOnEnable
+    case unknown
     case requesting
-    case verified
-    case needsSettings
+    case authorized
+    case denied
+}
 
-    static func observed(captureActive: Bool, capturePending: Bool, needsSettings: Bool) -> Self {
-        if captureActive { return .verified }
-        if capturePending { return .requesting }
-        return needsSettings ? .needsSettings : .requestOnEnable
+/// Reads the app's AudioCapture grant. If the private TCC entry points are unavailable,
+/// a single source can use the system prompt on AudioDeviceStart.
+@MainActor
+final class AppAudioCapturePermission {
+    private static let logger = Logger(subsystem: "com.oleksandr.AudioController", category: "AppAudioPermission")
+    private static let service = "kTCCServiceAudioCapture" as CFString
+    private typealias PreflightFunction = @convention(c) (CFString, CFDictionary?) -> Int32
+    private typealias Completion = @convention(block) @Sendable (Bool) -> Void
+    private typealias RequestFunction = @convention(c) (CFString, CFDictionary?, Completion) -> Void
+
+    private static let tccHandle = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW)
+    private static let preflightFunction: PreflightFunction? = {
+        guard let tccHandle, let symbol = dlsym(tccHandle, "TCCAccessPreflight") else { return nil }
+        return unsafeBitCast(symbol, to: PreflightFunction.self)
+    }()
+    private static let requestFunction: RequestFunction? = {
+        guard let tccHandle, let symbol = dlsym(tccHandle, "TCCAccessRequest") else { return nil }
+        return unsafeBitCast(symbol, to: RequestFunction.self)
+    }()
+
+    private(set) var status: AppAudioPermissionState = .unknown
+    var onChange: ((AppAudioPermissionState) -> Void)?
+    init() {
+        refresh()
+    }
+
+    /// TCC records the grant for Audio Controller, not for an individual app source.
+    func refresh() {
+        guard status != .requesting else { return }
+        guard let preflight = Self.preflightFunction else { return }
+        switch preflight(Self.service, nil) {
+        case 0: setStatus(.authorized)
+        case 1: setStatus(.denied)
+        default: setStatus(.unknown)
+        }
+    }
+
+    /// Returns false when the source has to invoke the documented Core Audio permission flow.
+    func request() -> Bool {
+        guard let request = Self.requestFunction else {
+            Self.logger.warning("TCC request SPI unavailable; using the Core Audio permission prompt")
+            return false
+        }
+        setStatus(.requesting)
+        request(Self.service, nil) { [weak self] granted in
+            Task { @MainActor in
+                self?.setStatus(granted ? .authorized : .denied)
+            }
+        }
+        return true
+    }
+
+    func beginCaptureRequest() { setStatus(.requesting) }
+    func markAuthorized() { setStatus(.authorized) }
+    func markDenied() { setStatus(.denied) }
+    func allowCaptureRetry() {
+        if Self.preflightFunction == nil, status == .denied { setStatus(.unknown) }
+    }
+
+    func endCaptureRequest() {
+        if status == .requesting { setStatus(.unknown) }
+    }
+
+    private func setStatus(_ newValue: AppAudioPermissionState) {
+        guard status != newValue else { return }
+        status = newValue
+        onChange?(newValue)
     }
 }
 
@@ -55,13 +119,17 @@ final class AppAudioService {
     var onDiscoveryIssueChange: ((String?) -> Void)?
     var onControlChange: (() -> Void)?
     var onControlError: ((AppAudioControlIssue) -> Void)?
+    var onRouteFinished: ((String) -> Void)?
     var onPlaybackError: ((String) -> Void)?
     private(set) var sources: [AppAudioSource] = []
     private(set) var discoveryIssue: String?
     private(set) var controlledIDs = Set<String>()
+    private(set) var runningAppIDs = Set<String>()
     private var lastDiagnostic: String?
     private var polling: Task<Void, Never>?
     private var sessions: [String: Session] = [:]
+    private var failedProcesses: [String: [AudioObjectID: pid_t]] = [:]
+    private var cleanupFailureIDs = Set<String>()
     private let playback = AppAudioPlaybackService()
     private struct Session {
         let token: UUID
@@ -79,13 +147,27 @@ final class AppAudioService {
         return !description.isEmpty
     }
 
-    func enable(_ source: AppAudioSource, level: Double) throws {
-        guard canControlVolume else { throw AppAudioRouteError.missingUsageDescription }
-        guard sessions[source.id] == nil else { return }
-        refresh()
-        guard let source = sources.first(where: { $0.id == source.id }), !source.processPIDs.isEmpty else {
-            throw AppAudioRouteError.sourceChanged
-        }
+    func allowRetry(for id: String) {
+        failedProcesses.removeValue(forKey: id)
+    }
+
+    func allowRetries() {
+        failedProcesses.removeAll()
+    }
+
+    func canEnableCurrent(_ source: AppAudioSource) -> Bool {
+        polling != nil && canControlVolume && !source.processPIDs.isEmpty && sessions[source.id] == nil
+            && !cleanupFailureIDs.contains(source.id) && failedProcesses[source.id] != source.processPIDs
+            && sources.contains { $0.id == source.id && $0.processPIDs == source.processPIDs }
+    }
+
+    /// Starts a route from the current HAL snapshot without triggering another discovery pass.
+    func enableCurrent(_ source: AppAudioSource, level: Double) {
+        guard canEnableCurrent(source) else { return }
+        startRoute(for: source, level: level)
+    }
+
+    private func startRoute(for source: AppAudioSource, level: Double) {
         let token = UUID()
         let route = AppAudioRoute(level: level)
         let task = Task.detached { [weak self] in
@@ -101,8 +183,7 @@ final class AppAudioService {
             } catch {
                 if !Task.isCancelled { failure = error }
             }
-            let issue = failure.map { AppAudioControlIssue($0, source: source) }
-            await self?.finishRoute(for: source.id, token: token, failure: issue)
+            await self?.finishRoute(for: source, token: token, failure: failure)
         }
         sessions[source.id] = Session(token: token, processPIDs: source.processPIDs, route: route, task: task)
         onControlChange?()
@@ -132,19 +213,26 @@ final class AppAudioService {
         }
     }
 
-    private func finishRoute(for id: String, token: UUID, failure: AppAudioControlIssue?) {
+    private func finishRoute(for source: AppAudioSource, token: UUID, failure: Error?) {
+        let id = source.id
         guard sessions[id]?.token == token else { return }
         sessions.removeValue(forKey: id)
         controlledIDs.remove(id)
+        if let failure {
+            if let error = failure as? AppAudioRouteError, case .cleanupFailed = error {
+                cleanupFailureIDs.insert(id)
+            }
+            failedProcesses[id] = source.processPIDs
+            onControlError?(AppAudioControlIssue(failure, source: source))
+        }
         onControlChange?()
-        if let failure { onControlError?(failure) }
+        if polling != nil { onRouteFinished?(id) }
     }
 
     func start() {
         guard polling == nil else { return }
         playback.onChange = { [weak self] in self?.refresh() }
         playback.onError = { [weak self] message in self?.onPlaybackError?(message) }
-        refresh()
         polling = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
@@ -152,6 +240,7 @@ final class AppAudioService {
                 self.refresh()
             }
         }
+        refresh()
     }
 
     func stop() {
@@ -174,6 +263,7 @@ final class AppAudioService {
         }
 
         let running = NSWorkspace.shared.runningApplications
+        let nextRunningAppIDs = Set(running.map(Self.instanceID))
         playback.updateTargets(running.compactMap { app in
             guard app.bundleIdentifier == AppAudioPlaybackTarget.bundleID, let launchDate = app.launchDate else {
                 return nil
@@ -257,8 +347,11 @@ final class AppAudioService {
             let order = $0.name.localizedStandardCompare($1.name)
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
         }
-        if next != sources {
+        if next != sources || nextRunningAppIDs != runningAppIDs {
             sources = next
+            runningAppIDs = nextRunningAppIDs
+            let activeProcesses = Dictionary(uniqueKeysWithValues: next.map { ($0.id, $0.processPIDs) })
+            failedProcesses = failedProcesses.filter { activeProcesses[$0.key] == $0.value }
             for (id, session) in sessions where !next.contains(where: {
                 $0.id == id && $0.processPIDs == session.processPIDs
             }) {

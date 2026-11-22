@@ -8,7 +8,6 @@ struct AudioControllerView: View {
     @FocusState private var deviceListFocused: Bool
     @State private var deviceInventoryExpanded = false
     @State private var appAudioNoticesExpanded = false
-    @State private var privacyPopoverPresented = false
     private static let keypadEnter = KeyEquivalent("\u{3}")
 
     var body: some View {
@@ -60,12 +59,10 @@ struct AudioControllerView: View {
                 }
             }
             .onChange(of: model.appControlError?.eventID) { _, _ in
-                let issue = model.appControlError
-                guard let issue, issue.offersPrivacySettings else { return }
-                if let source = model.appSources.first(where: { $0.id == issue.sourceID }) {
-                    model.selectAppAudioPermissionSource(source)
-                }
-                privacyPopoverPresented = true
+                if model.appControlError != nil { appAudioNoticesExpanded = true }
+            }
+            .onChange(of: model.appAudioPermissionStatus) { _, status in
+                if status == .denied { appAudioNoticesExpanded = true }
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -87,21 +84,6 @@ struct AudioControllerView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 4)
-            Button {
-                privacyPopoverPresented.toggle()
-            } label: {
-                HandFingerprintSymbol(state: model.appAudioPermissionState)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("System Audio Recording privacy")
-            .accessibilityLabel(privacyAccessibilityLabel)
-            .accessibilityHint("Show permission status and privacy settings")
-            .popover(isPresented: $privacyPopoverPresented, arrowEdge: .top) {
-                privacyCard.frame(width: 310).padding(14)
-                    .onExitCommand { privacyPopoverPresented = false }
-            }
             Button { openSettings() } label: {
                 Image(systemName: "gearshape")
                     .font(.system(size: 15, weight: .medium))
@@ -122,102 +104,6 @@ struct AudioControllerView: View {
         .padding(.horizontal, 15)
         .padding(.top, 13)
         .padding(.bottom, 10)
-    }
-
-    private var cardPrivacyTint: Color {
-        model.selectedAppAudioPermissionState == .needsSettings ? .orange :
-            (model.selectedAppAudioPermissionState == .verified ? .green : .secondary)
-    }
-    private var privacyAccessibilityLabel: String {
-        switch model.appAudioPermissionState {
-        case .requestOnEnable: "No app audio capture active"
-        case .requesting: "App audio capture starting"
-        case .verified: "App audio capture active"
-        case .needsSettings: "App audio capture needs System Settings"
-        }
-    }
-    private var selectedPrivacySource: AppAudioSource? {
-        model.appAudioPermissionSource
-    }
-    private var selectedPrivacySourceID: String? {
-        selectedPrivacySource?.id ?? model.appAudioPermissionSourceID
-    }
-    private var selectedPrivacySourceIsControlled: Bool {
-        guard let id = selectedPrivacySourceID else { return false }
-        return model.controlledAppIDs.contains(id)
-    }
-    private var selectedPrivacySourceIsStopping: Bool {
-        guard let id = selectedPrivacySourceID else { return false }
-        return model.stoppingAppIDs.contains(id)
-    }
-    private var selectedPrivacySourceIsPending: Bool {
-        guard let id = selectedPrivacySourceID else { return false }
-        return model.pendingAppIDs.contains(id)
-    }
-
-    private func showPrivacyCard(for source: AppAudioSource) {
-        model.selectAppAudioPermissionSource(source)
-        privacyPopoverPresented = true
-    }
-
-    private var privacyCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("System Audio Recording", systemImage: "hand.raised.fill")
-                .font(.system(size: 13, weight: .semibold))
-            if selectedPrivacySourceIsStopping, let sourceName = selectedPrivacySource?.name ?? model.appAudioPermissionSourceName {
-                Text("Stopping separate volume control for \(sourceName).")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if selectedPrivacySourceIsControlled, let sourceName = selectedPrivacySource?.name ?? model.appAudioPermissionSourceName {
-                Text("Separate volume control is active for \(sourceName).")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if let source = selectedPrivacySource {
-                Text("Enable separate volume control for \(source.name)? This will start controlling its audio. System Audio Recording access is required; the microphone is not accessed.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if let sourceName = model.appAudioPermissionSourceName {
-                Text("\(sourceName) is no longer in the active app audio list. Retry is available when that source returns. The microphone is not accessed.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text("Needed to control a selected app's volume. Choose Enable on an app row to continue. The microphone is not accessed.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack(spacing: 6) {
-                Circle().fill(selectedPrivacySourceIsControlled ? .green : cardPrivacyTint).frame(width: 7, height: 7)
-                Text(privacyStateDescription).font(.system(size: 11, weight: .medium))
-            }
-            HStack {
-                if !selectedPrivacySourceIsControlled && !selectedPrivacySourceIsStopping {
-                    Button(model.selectedAppAudioPermissionState == .needsSettings ? "Retry" : "Request") {
-                        if let source = selectedPrivacySource { model.requestSystemAudioPermission(for: source) }
-                    }
-                    .buttonStyle(.borderedProminent).controlSize(.small)
-                    .disabled(selectedPrivacySource == nil || !model.canControlAppVolume || selectedPrivacySourceIsPending)
-                    .help(model.canControlAppVolume ? "Start controlling this app's audio" : model.appVolumeUnavailableReason)
-                }
-                Button("Open System Settings") { model.openAudioPrivacySettings() }
-                    .buttonStyle(.bordered).controlSize(.small)
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("System Audio Recording permission")
-    }
-    private var privacyStateDescription: String {
-        if selectedPrivacySourceIsStopping { return "Stopping capture…" }
-        if selectedPrivacySourceIsControlled { return "Capture active" }
-        if selectedPrivacySourceIsPending { return "Starting capture…" }
-        if selectedPrivacySource == nil && model.appAudioPermissionSourceName == nil {
-            return "Choose an app to request access"
-        }
-        return switch model.selectedAppAudioPermissionState {
-        case .requestOnEnable: "Ready to request"
-        case .requesting: "Starting capture…"
-        case .verified: "Capture active"
-        case .needsSettings: "Action needed in System Settings"
-        }
     }
 
     private var sectionPicker: some View {
@@ -283,7 +169,7 @@ struct AudioControllerView: View {
             case .return, Self.keypadEnter:
                 if let appID = model.keyboardAppID,
                    let source = model.appSources.first(where: { $0.id == appID }) {
-                    showPrivacyCard(for: source)
+                    model.enableAppVolume(for: source)
                     return .handled
                 }
                 return press.phase == .down && model.selectKeyboardDevice() ? .handled : .ignored
@@ -426,6 +312,13 @@ struct AudioControllerView: View {
                             .foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    if model.appAudioPermissionStatus == .denied || model.appControlError?.offersPrivacySettings == true {
+                        Button("Open Audio Capture Settings") {
+                            model.openAudioPrivacySettings()
+                        }
+                        .font(.system(size: 9, weight: .medium))
+                        .buttonStyle(.link)
+                    }
                     if let error = model.appPlaybackError {
                         Text(error)
                             .font(.system(size: 9))
@@ -441,8 +334,7 @@ struct AudioControllerView: View {
                 VStack(spacing: 2) {
                     ForEach(model.appSources) { source in
                         AppAudioRow(source: source, model: model,
-                                    isKeyboardTarget: deviceListFocused && model.keyboardAppID == source.id,
-                                    onRequestPermission: { showPrivacyCard(for: source) })
+                                    isKeyboardTarget: deviceListFocused && model.keyboardAppID == source.id)
                             .id("app-\(source.id)")
                         }
                     .padding(.horizontal, 8)
@@ -523,7 +415,6 @@ private struct AppAudioRow: View {
     let source: AppAudioSource
     @ObservedObject var model: AudioControllerModel
     let isKeyboardTarget: Bool
-    let onRequestPermission: () -> Void
 
     private var enabled: Bool { model.controlledAppIDs.contains(source.id) }
     private var pending: Bool { model.pendingAppIDs.contains(source.id) }
@@ -538,10 +429,14 @@ private struct AppAudioRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: "app.fill")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .frame(width: 24)
+            if let action = source.playbackAction {
+                playbackButton(action)
+            } else {
+                Image(systemName: hasOutput ? "pause.fill" : "play.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(source.name)
                     .font(.system(size: 11, weight: .medium))
@@ -560,16 +455,13 @@ private struct AppAudioRow: View {
                 }
             }
             .frame(minWidth: 85, maxWidth: .infinity, alignment: .leading)
-            if let action = source.playbackAction {
-                playbackButton(action)
-            }
             if canAdjust {
                 Slider(value: Binding(
                     get: { model.appLevel(for: source) },
                     set: { model.setAppLevel($0, for: source) }
                 ), in: 0...1)
                 .tint(Color(red: 0.70, green: 0.31, blue: 0.71))
-                .frame(width: source.playbackAction == nil ? 110 : 92)
+                .frame(width: 92)
                 Text("\(Int((model.appLevel(for: source) * 100).rounded()))%")
                     .font(.system(size: 10, weight: .medium, design: .rounded))
                     .monospacedDigit()
@@ -585,7 +477,7 @@ private struct AppAudioRow: View {
                     if pending {
                         model.disableAppVolume(for: source)
                     } else {
-                        onRequestPermission()
+                        model.enableAppVolume(for: source)
                     }
                 }
                     .font(.system(size: 10, weight: .medium))
@@ -613,29 +505,33 @@ private struct AppAudioRow: View {
     }
 
     private func playbackButton(_ action: AppAudioPlaybackAction) -> some View {
-        let title: String
+        let symbol: String
         let help: String
         switch action {
         case .pause:
-            title = "Pause"
+            symbol = "pause.fill"
             help = "Pause \(source.name)"
         case .resume:
-            title = "Play"
+            symbol = "play.fill"
             help = "Resume \(source.name)"
         case .allow:
-            title = "Allow"
+            symbol = "lock.open"
             help = "Request Automation access for Music playback"
         case .automationSettings:
-            title = "Automation"
+            symbol = "gearshape"
             help = "Open Automation settings for Music"
         case .busy:
-            title = "Waiting…"
+            symbol = "ellipsis"
             help = "Waiting for Music to report its playback state"
         }
-        return Button(title) { model.performPlaybackAction(for: source) }
-            .font(.system(size: 10, weight: .medium))
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
+        return Button { model.performPlaybackAction(for: source) } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .semibold))
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
             .disabled(action == .busy)
             .help(help)
             .accessibilityLabel(help)
@@ -925,13 +821,17 @@ private struct SettingsPanel: View {
                 VStack(alignment: .trailing, spacing: 3) {
                     Text(shortcut.isRecording ? "Press shortcut…" : shortcut.label)
                         .font(.system(size: 10, weight: .medium, design: .rounded))
+                }
+                .overlay(alignment: .trailing) {
                     if !shortcut.isRecording {
-                        Label("Click to change", systemImage: "pencil")
+                        Image(systemName: "pencil")
                             .font(.system(size: 8, weight: .medium))
                             .foregroundStyle(.secondary)
+                            .offset(x: 13)
                     }
                 }
                 .padding(.horizontal, 7)
+                .padding(.trailing, shortcut.isRecording ? 0 : 12)
                 .padding(.vertical, 4)
                 .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
             }
@@ -939,49 +839,5 @@ private struct SettingsPanel: View {
             .accessibilityLabel(shortcut.isRecording ? "Press shortcut" : "\(shortcut.label), click to change")
             .accessibilityHint(shortcut.isRecording ? "Press a key combination or Escape to cancel" : "Record a new keyboard shortcut")
         }
-    }
-}
-
-private struct HandFingerprintSymbol: View {
-    let state: AppAudioPermissionState
-
-    private var greenOpacity: Double {
-        switch state {
-        case .verified: 0.72
-        case .needsSettings: 0.30
-        case .requesting: 0.46
-        case .requestOnEnable: 0.26
-        }
-    }
-
-    private var orangeOpacity: Double {
-        switch state {
-        case .verified: 0.38
-        case .needsSettings: 0.72
-        case .requesting: 0.46
-        case .requestOnEnable: 0.26
-        }
-    }
-
-    var body: some View {
-        ZStack {
-            Image(systemName: "hand.raised.fill")
-                .font(.system(size: 18, weight: .regular))
-                .foregroundStyle(.secondary)
-            Image(systemName: "touchid")
-                .font(.system(size: 8, weight: .medium))
-                .foregroundStyle(
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.47, green: 0.75, blue: 0.58).opacity(greenOpacity),
-                            Color(red: 0.91, green: 0.61, blue: 0.38).opacity(orangeOpacity)
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
-                .offset(y: 3)
-        }
-        .accessibilityHidden(true)
     }
 }
