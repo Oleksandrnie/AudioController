@@ -1,130 +1,84 @@
-# macOS Audio Controller — MVP
+# AudioController
 
-## Цель
+A native macOS menu bar utility for selecting audio devices and adjusting device and application volume.
 
-Лёгкая нативная утилита для macOS в menu bar. Она позволяет переключать аудиоустройства и управлять поддерживаемой громкостью без открытия системных настроек.
+## Features
 
-- **Стек:** Swift, SwiftUI, CoreAudio.
-- **Платформа:** macOS, Apple Silicon (MacBook Pro M1).
-- **Минимальная версия:** macOS 27.2.1.
-- **Распространение:** локальное приложение для личного использования.
-- **Работа:** полностью офлайн.
+- Switch between available output devices and microphones.
+- Adjust supported device volume and microphone input gain.
+- Control application volume independently of the selected output device's master volume.
+- Discover active Core Audio sources, including supported browser helper processes.
+- Pause and resume Music using a single contextual playback button.
+- Hide and pin devices, configure a global shortcut, and navigate with the keyboard.
+- Launch at login and save per-application volume preferences locally.
+- Operates offline without telemetry or audio-file recording.
 
-## Сборка и версии
+## Requirements
 
-Проект собран как отдельный SwiftPM app. `VERSION` содержит semver-версию приложения; повышайте её при выпуске новых изменений (patch для исправлений, minor для совместимых функций, major для несовместимых изменений). Локальный счётчик `build/.last-build-number` увеличивается при каждой сборке. Версия и номер сборки записываются в `Info.plist`, имя DMG и отображаются в Settings. Счётчик и артефакты исключены из Git.
+- macOS **27.2.1 or later** (the current deployment target).
+- Apple Silicon is the tested platform. Other configurations have not been verified.
+- Xcode or Command Line Tools with Swift 6 and a compatible macOS SDK.
+- System build tools: `codesign`, `hdiutil`, `sips`, `iconutil`, and `SetFile`.
 
-Приложение работает офлайн, поэтому показывает установленную версию, но не проверяет, вышло ли обновление.
+## Build and install
 
-1. Дважды щёлкните `setup_environment.command`, чтобы проверить macOS, Swift, подпись/упаковку и инструменты иконок (`sips`, `iconutil`, `SetFile`).
-2. Дважды щёлкните `build_dmg.command`, чтобы собрать приложение и DMG.
-
-Либо запустите команды из Terminal в папке проекта:
+Clone the repository, then open `setup_environment.command` to check prerequisites and `build_dmg.command` to build the app and installer. You can also run:
 
 ```sh
 bash Scripts/setup-environment.sh
-bash Scripts/build-app.sh
 bash Scripts/build-installer.sh
 ```
 
-Результаты сборки:
+Outputs are generated inside the project:
 
 - `build/AudioController.app`
-- `installers/AudioController-<версия>-build<номер>-macOS.dmg`
+- `installers/AudioController-<version>-build<number>-macOS.dmg`
 
-Скрипты выбирают доступную Apple Development подпись, если она есть, иначе используют ad-hoc подпись. Это локальная сборка без notarization. Успешная компиляция и проверка DMG не подтверждают поведение интерфейса после запуска.
+Open the DMG, drag AudioController into Applications, and launch it from there. Local builds use an available Apple Development identity or an ad-hoc signature. They are not notarized; successful packaging does not establish runtime behavior on every Mac.
 
-Иконка приложения хранится как исходный PNG в `Resources/AppIcon.png`; `Scripts/build-app-icon.sh` детерминированно преобразует её в ICNS с помощью системных `sips` и `iconutil`. Сборка помещает ICNS в app bundle и задаёт `CFBundleIconFile`. DMG получает ту же иконку тома через `.VolumeIcon.icns` и `SetFile -a C` до преобразования в сжатый образ.
+The semantic version is stored in `VERSION`. A local ignored build counter increments for each package build. Both values appear in the app's Settings and installer filename.
 
-## Интерфейс
+## Usage
 
+Click the menu bar icon to open the panel. Output and Input list currently connected devices. Expand the live-device inventory to hide or pin devices. App Audio lists active output clients and automatically connects separate volume controls after macOS grants system-audio access.
 
-- Кнопка Play в menu bar; по нажатию открывается компактный popover.
-- Тёмная тема с нативными элементами macOS.
-- Вверху показываются активные устройства ввода и вывода; ниже — разделы Output и Input.
-- Для каждого устройства показываются название, иконка, громкость и ползунок, если управление поддерживается.
-- Активное устройство выделяется визуально. Отображаются только доступные устройства.
-- Интерфейс обновляется при подключении и отключении устройств.
-- Строка `CoreAudio · N live devices` внизу раскрывает список доступных устройств ввода и вывода. Для каждого направления можно отдельно скрыть/показать устройство или закрепить его; настройки сохраняются по стабильному UID и направлению. Закреплённые устройства показываются первыми в своей вкладке.
-- Popover раскрывается от значка menu bar вниз и ограничивает высоту видимой областью экрана; длинное содержимое прокручивается.
+Default keyboard controls:
 
-## Output
+| Key | Action |
+| --- | --- |
+| Fn + Control + F10 | Open or close the panel; editable in Settings |
+| Tab / Shift+Tab | Switch Output and Input |
+| Up / Down | Move between devices and app sources |
+| Enter | Select the focused device or perform the available app action |
+| Left / Right | Adjust supported volume by 5 percentage points |
+| Escape | Close the panel or cancel shortcut recording |
 
-- Получать список только доступных сейчас выходов через CoreAudio: встроенные динамики, подключённые AirPods, наушники в разъёме и другие доступные внешние устройства. Недоступные устройства не показывать; обновлять список при подключении, отключении и смене маршрута.
-- Переключать системное устройство вывода.
-- Читать и менять громкость выбранного устройства, если оно поддерживает программное управление.
-- Показывать фактическую громкость и поддерживать mute, если устройство предоставляет такой механизм.
-- Синхронизировать состояние с изменениями macOS.
+## Permissions
 
-## Input
+macOS controls authorization for System Audio Recording, which is needed for Core Audio taps used by per-app volume. Source discovery itself does not capture audio. Music playback commands require a separate Automation grant for Music. Denied access can be restored in System Settings → Privacy & Security. The app does not capture the microphone for per-app volume.
 
-- Получать список доступных устройств ввода и переключать системный микрофон по умолчанию.
-- Показывать и регулировать input gain в поддерживаемом устройством диапазоне.
-- Запланировано сохранение значений для каждого устройства и восстановление при повторном подключении, если устройство допускает запись.
-- Не подменять реальное значение программной имитацией.
+## Limitations
 
-В MVP нужен контроль input gain, а не измерение уровня аудиосигнала. Это разные параметры.
+- Per-app volume currently requires a physical output with a supported single stereo stream and compatible PCM format. Unsupported routes leave native playback available.
+- HAL output activity can remain registered during silence; this is not an audible-level meter or a list of browser tabs.
+- Browser Play/Pause is not implemented. Music supports native playback control.
+- Simultaneous output to multiple devices is not implemented.
+- Some devices do not expose writable volume or gain controls.
+- Process ownership and permission checks use private macOS APIs with fallbacks; future macOS changes can affect them.
+- Changing the default output or source process releases the old route and attempts recovery with the saved level. Cleanup failures are reported in the interface.
 
-## Горячие клавиши
+## Development
 
-- Fn + Control + F10 по умолчанию открывает и закрывает popover. Комбинацию можно записать в Settings, она сохраняется между запусками; при конфликте прежняя комбинация остаётся активной.
-- В основной панели Tab и Shift+Tab переключают Output и Input и возвращают фокус к списку устройств; другие кнопки и строки не попадают в цикл Tab. Когда открыты Settings, Tab работает стандартно для элементов настроек.
-- ↑ и ↓ перемещают фокус по доступным устройствам и приложениям с активным аудиовыходом.
-- Enter выбирает устройство под фокусом или выполняет доступное действие для активного приложения.
-- ← и → уменьшают или увеличивают поддерживаемый уровень элемента под фокусом на 5 процентных пунктов. Если действие недоступно или фокус на поле Settings, работают стандартные клавиши macOS.
-- Escape закрывает popover. Во время записи комбинации Escape отменяет запись.
-- В MVP также запланирована дополнительная глобальная комбинация для циклического переключения доступных аудиовыходов в заданном порядке.
+The app is a Swift package. UI, device control, source discovery, app-audio routing, and Music playback are kept in separate source files under `Sources/AudioController`. Build scripts resolve paths relative to the project folder.
 
-## APP AUDIO
+```sh
+swift build
+```
 
-- Под списком выходов отображаются приложения с активным аудиовыходом по данным CoreAudio. Состояние активного потока может сохраняться даже во время тишины.
-- Список обновляется по событиям CoreAudio и дополнительно проверяется раз в секунду; временная ошибка чтения одного процесса не блокирует остальные строки. Само обнаружение не требует захвата звука.
-- Для активных источников отдельная громкость подключается автоматически после системного разрешения на захват аудио. Приложение использует Core Audio tap и не читает микрофон.
-- Tap передаёт звук через отдельный регулятор до системной громкости физического устройства. При смене процесса или выхода и ошибках маршрут освобождается и при возможности создаётся заново с сохранённой громкостью. Тишина при исправных аудиоколбэках сама по себе не останавливает маршрут.
-- Для per-app управления нужен физический выход с одним стереопотоком. Tap и клиент AUHAL используют interleaved Float32 с частотой выбранного устройства. На неподдерживаемом маршруте системный уровень устройства продолжает работать независимо.
-- Music поддерживает одну кнопку воспроизведения. При подтверждённом воспроизведении она показывает Pause, при подтверждённой паузе — Play. Для управления нужно отдельно разрешить Audio Controller управлять Music в Privacy & Security → Automation.
-- Music остаётся в списке во время подтверждённой паузы. Уровень отдельного приложения снова доступен после восстановления активного аудиопотока. Для Safari и Chrome управление воспроизведением недоступно: используемые браузерами интерфейсы не позволяют надёжно сопоставить аудиопоток с проигрывателем.
-- Список показывает активные процессы Core Audio. Экземпляры одного приложения управляются отдельно, а рядом с одинаковыми именами отображается PID. Вспомогательные процессы без подтверждённого владельца показываются отдельными строками.
+Build products, local environments, signing material, and installers must stay out of Git. Repository safety tooling is documented in `.repo-safety/`. No prebuilt binary is included in the repository.
 
-## Настройки
+## License
 
-- Launch at Login.
-- Настраиваемые горячие клавиши.
-- Порядок переключения устройств.
-- Локальное хранение настроек.
+Copyright (c) 2026 Oleksandr Niemchenko.
 
-Запоминание громкости по устройствам и фиксация выбранного микрофона запланированы. Эти настройки появятся после подключения соответствующего поведения к CoreAudio.
-
-## Архитектура и ограничения
-
-- SwiftUI для интерфейса; `MenuBarExtra` или `NSStatusItem` + `NSPopover` для menu bar.
-- CoreAudio для обнаружения, выбора устройств и доступных операций с громкостью.
-- CoreAudio property listeners для отслеживания изменений устройств и громкости.
-- UserDefaults для пользовательских настроек.
-- Разделять аудиологику и UI; использовать стабильные UID устройств, а не только имена.
-- До реализации проверять доступность CoreAudio API каждой операции и корректно обрабатывать устройства без программного управления.
-
-Не входят в текущую реализацию: эквалайзер/AutoEQ, Bass Boost, Loudness Compensation, виртуальные устройства как системный выход, одновременный вывод на несколько устройств, запись звука в файлы, сеть, телеметрия, аналитика, автообновление и сторонние драйверы.
-
-## Критерии приёмки
-
-1. Приложение запускается и отображается в menu bar.
-2. Обнаруживает MacBook Pro Speakers, MacBook Pro Microphone и подключённые AirPods Pro.
-3. Переключает системный аудиовыход и микрофон.
-4. Показывает и меняет громкость там, где это поддерживается.
-5. Для запланированного запоминания громкости: сохраняет и восстанавливает уровень устройства, если оно доступно и допускает изменение.
-6. Реагирует на подключение и отключение AirPods.
-7. Позволяет переключать Output/Input, перемещать фокус по устройствам и APP AUDIO и менять доступные уровни с клавиатуры.
-8. Отображает активные аудиопроцессы и при системном разрешении регулирует выбранный процесс независимо от master volume; после остановки tap обычное воспроизведение восстанавливается.
-9. Не требует интернета.
-10. Корректно работает после перезапуска приложения и macOS.
-
-## Порядок разработки
-
-1. Подготовить краткий технический план и проверить ограничения macOS/CoreAudio.
-2. Реализовать и проверить CoreAudio Service: обнаружение, переключение, чтение и изменение поддерживаемой громкости.
-3. Создать SwiftUI menu bar интерфейс по референсам.
-4. Добавить настройки, горячие клавиши и обработку подключения устройств.
-
-
-Согласованные будущие задачи и статус их выполнения находятся в [BACKLOG.md](BACKLOG.md).
+Licensed under the GNU General Public License version 3. See [LICENSE](LICENSE).

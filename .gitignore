@@ -1,0 +1,26 @@
+# macOS
+.DS_Store
+._*
+# Swift / Xcode
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+# Generated bundles, installers and caches
+build/
+*.app/
+*.dmg
+*.pkg
+*.zip
+*.dSYM/
+# Local data and secrets
+.venv/
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+.repo-safety/logs/
